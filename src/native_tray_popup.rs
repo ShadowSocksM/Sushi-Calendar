@@ -206,9 +206,10 @@ pub fn start(note_request:Arc<AtomicU64>)->Arc<AtomicU8>{let c=Arc::new(AtomicU8
 // Sushi desktop widget: ten selectable themes, saved position and opacity.
 // All widget Win32 calls stay on its own UI thread.
 #[derive(serde::Serialize,serde::Deserialize,Clone)]
-struct WidgetPrefs { x:i32,y:i32,theme:usize,opacity:u8 }
+#[serde(default)]
+struct WidgetPrefs { x:i32,y:i32,theme:usize,opacity:u8,width:i32,height:i32,locked:bool }
 impl Default for WidgetPrefs{
- fn default()->Self{Self{x:45,y:90,theme:0,opacity:204}}
+ fn default()->Self{Self{x:45,y:90,theme:0,opacity:204,width:200,height:210,locked:false}}
 }
 fn widget_prefs_path()->std::path::PathBuf{
  dirs::config_dir().unwrap_or_else(||std::path::PathBuf::from("."))
@@ -221,7 +222,16 @@ fn load_widget_prefs()->WidgetPrefs{
 fn save_widget_prefs(p:&WidgetPrefs){
  let path=widget_prefs_path();
  if let Some(parent)=path.parent(){let _=std::fs::create_dir_all(parent);}
- if let Ok(json)=serde_json::to_vec_pretty(p){let _=std::fs::write(path,json);}
+ if let Ok(json)=serde_json::to_vec_pretty(p){
+  let tmp=path.with_extension("json.tmp");
+  let result=(|| -> std::io::Result<()> {
+   use std::io::Write;
+   let mut file=std::fs::File::create(&tmp)?;
+   file.write_all(&json)?;file.sync_all()?;drop(file);
+   std::fs::rename(&tmp,&path)
+  })();
+  if let Err(e)=result{crate::diagnostic_log(&format!("WIDGET save failed: {}",e));}
+ }
 }
 const WIDGET_THEMES:[(&str,u32,u32);10]=[
  ("۱. مشکی کلاسیک",0x00151515,0),
@@ -235,7 +245,19 @@ const WIDGET_THEMES:[(&str,u32,u32);10]=[
  ("۹. شیشه روشن",0x00554c4b,0x00ffffff),
  ("۱۰. آبی مات",0x003b251d,0x009edaff),
 ];
-struct WidgetState { request:Arc<AtomicU64>,prefs:WidgetPrefs,brush:HBRUSH,drag:bool,drag_x:i32,drag_y:i32,origin_x:i32,origin_y:i32 }
+struct WidgetState { request:Arc<AtomicU64>,prefs:WidgetPrefs,brush:HBRUSH,drag:bool,drag_x:i32,drag_y:i32,origin_x:i32,origin_y:i32,origin_w:i32,origin_h:i32,edges:u8 }
+const MIN_W:i32=120; const MIN_H:i32=130;
+fn widget_edges(x:i32,y:i32,w:i32,h:i32)->u8{
+ (if x<10{1}else if x>=w-10{2}else{0}) | (if y<10{4}else if y>=h-10{8}else{0})
+}
+unsafe fn widget_region(hwnd:HWND,w:i32,h:i32){
+ let r=CreateRoundRectRgn(0,0,w,h,30,30);
+ if SetWindowRgn(hwnd,r,1)==0 {DeleteObject(r as _);}
+}
+unsafe fn persist_geometry(hwnd:HWND,st:&mut WidgetState){
+ let mut r:RECT=std::mem::zeroed();
+ if GetWindowRect(hwnd,&mut r)!=0 {st.prefs.x=r.left;st.prefs.y=r.top;st.prefs.width=r.right-r.left;st.prefs.height=r.bottom-r.top;save_widget_prefs(&st.prefs);}
+}
 unsafe fn apply_widget_style(hwnd:HWND,p:&WidgetPrefs){
  // WS_EX_LAYERED allows per-window opacity, without changing note hit testing.
  let ex=GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
@@ -254,12 +276,17 @@ unsafe fn widget_menu(hwnd:HWND,st:&mut WidgetState){
   let label=wide(&format!("شفافیت: {}٪",(*opacity as u32)*100/255));
   AppendMenuW(menu,MF_STRING | if st.prefs.opacity==*opacity{MF_CHECKED}else{0},(1100+i) as usize,label.as_ptr());
  }
+ AppendMenuW(menu,MF_SEPARATOR,0,std::ptr::null());
+ AppendMenuW(menu,MF_STRING | if st.prefs.locked{MF_CHECKED}else{0},1200,wide("Lock Widget").as_ptr());
+ AppendMenuW(menu,MF_STRING | if st.prefs.locked{MF_GRAYED}else{0},1201,wide("Reset Size").as_ptr());
  let mut pt:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();
  GetCursorPos(&mut pt);
  SetForegroundWindow(hwnd);
  let selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,std::ptr::null());
  if (1000..1010).contains(&selected){st.prefs.theme=(selected-1000) as usize;}
  else if (1100..1107).contains(&selected){st.prefs.opacity=[255,230,204,178,153,128,102][(selected-1100) as usize];}
+ else if selected==1200{st.prefs.locked=!st.prefs.locked;}
+ else if selected==1201 && !st.prefs.locked{SetWindowPos(hwnd,std::ptr::null_mut(),0,0,200,210,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);widget_region(hwnd,200,210);persist_geometry(hwnd,st);}
  save_widget_prefs(&st.prefs);
  apply_widget_style(hwnd,&st.prefs);
  DestroyMenu(menu);
@@ -271,35 +298,49 @@ unsafe extern "system" fn widget_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
    if !p.is_null(){let(y,m,d)=crate::ty_now();(*p).request.store((y as u64)*10000+(m as u64)*100+d as u64,Ordering::SeqCst);}
    0
   },
+  WM_SETCURSOR=>{
+   if !p.is_null() && !(*p).prefs.locked {
+    let mut c:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();let mut r:RECT=std::mem::zeroed();
+    GetCursorPos(&mut c);GetWindowRect(hwnd,&mut r);
+    let e=if (*p).drag{(*p).edges}else{widget_edges(c.x-r.left,c.y-r.top,r.right-r.left,r.bottom-r.top)};
+    let id=match e{1|2=>IDC_SIZEWE,4|8=>IDC_SIZENS,5|10=>IDC_SIZENWSE,6|9=>IDC_SIZENESW,_=>IDC_ARROW};
+    SetCursor(LoadCursorW(std::ptr::null_mut(),id));return 1;
+   }
+   DefWindowProcW(hwnd,msg,wp,lp)
+  },
   WM_LBUTTONDOWN=>{
-   if !p.is_null(){
-    // Capture cursor position in SCREEN coordinates. Client coordinates
-    // change as the widget moves, causing jumpy/slow feedback loops.
-    let mut cursor:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();
-    GetCursorPos(&mut cursor);
-    (*p).drag=true;(*p).drag_x=cursor.x;(*p).drag_y=cursor.y;
-    let mut rect:RECT=std::mem::zeroed();GetWindowRect(hwnd,&mut rect);
-    (*p).origin_x=rect.left;(*p).origin_y=rect.top;
-    SetCapture(hwnd);
-   } 0
+   if !p.is_null() && !(*p).prefs.locked {
+    let mut c:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();let mut r:RECT=std::mem::zeroed();
+    GetCursorPos(&mut c);GetWindowRect(hwnd,&mut r);
+    let st=&mut *p;st.drag=true;st.drag_x=c.x;st.drag_y=c.y;st.origin_x=r.left;st.origin_y=r.top;st.origin_w=r.right-r.left;st.origin_h=r.bottom-r.top;
+    st.edges=widget_edges(c.x-r.left,c.y-r.top,st.origin_w,st.origin_h);SetCapture(hwnd);
+   }0
   },
   WM_MOUSEMOVE=>{
-   if !p.is_null()&&(*p).drag{
-    let mut cursor:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();
-    if GetCursorPos(&mut cursor)!=0 {
-     let nx=(*p).origin_x+cursor.x-(*p).drag_x;
-     let ny=(*p).origin_y+cursor.y-(*p).drag_y;
-     SetWindowPos(hwnd,std::ptr::null_mut(),nx,ny,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+   if !p.is_null() && (*p).drag {
+    let mut c:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();
+    if GetCursorPos(&mut c)!=0 {
+     let st=&*p;let dx=c.x-st.drag_x;let dy=c.y-st.drag_y;
+     let(mut x,mut y,mut w,mut h)=(st.origin_x,st.origin_y,st.origin_w,st.origin_h);
+     if st.edges==0{x+=dx;y+=dy;}else{
+      let maxw=GetSystemMetrics(SM_CXSCREEN).max(MIN_W);let maxh=GetSystemMetrics(SM_CYSCREEN).max(MIN_H);
+      if st.edges&1!=0{w=(w-dx).clamp(MIN_W,maxw);x+=st.origin_w-w;}
+      if st.edges&2!=0{w=(w+dx).clamp(MIN_W,maxw);}
+      if st.edges&4!=0{h=(h-dy).clamp(MIN_H,maxh);y+=st.origin_h-h;}
+      if st.edges&8!=0{h=(h+dy).clamp(MIN_H,maxh);}
+     }
+     SetWindowPos(hwnd,std::ptr::null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+     if st.edges!=0{widget_region(hwnd,w,h);InvalidateRect(hwnd,std::ptr::null(),0);}
     }
    }0
   },
   WM_LBUTTONUP=>{
-   if !p.is_null()&&(*p).drag{
-    (*p).drag=false;ReleaseCapture();
-    let mut rect:RECT=std::mem::zeroed();GetWindowRect(hwnd,&mut rect);
-    (*p).prefs.x=rect.left;(*p).prefs.y=rect.top;save_widget_prefs(&(*p).prefs);
-   }0
+   if !p.is_null() && (*p).drag {(*p).drag=false;persist_geometry(hwnd,&mut *p);ReleaseCapture();}0
   },
+  WM_CAPTURECHANGED=>{if !p.is_null() && (*p).drag{(*p).drag=false;persist_geometry(hwnd,&mut *p);}0},
+  WM_QUERYENDSESSION=>{if !p.is_null(){persist_geometry(hwnd,&mut *p);}1},
+  WM_ENDSESSION=>{if wp!=0 && !p.is_null(){persist_geometry(hwnd,&mut *p);}0},
+  WM_CLOSE=>{if !p.is_null(){persist_geometry(hwnd,&mut *p);}DefWindowProcW(hwnd,msg,wp,lp)},
   WM_RBUTTONUP=>{if !p.is_null(){widget_menu(hwnd,&mut *p);}0},
   WM_PAINT=>{
    let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);
@@ -307,41 +348,36 @@ unsafe extern "system" fn widget_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
     let theme=(*p).prefs.theme.min(9);
     let (_,bg,border)=WIDGET_THEMES[theme];
     let mut rc:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut rc);
+    let w=rc.right.max(1);let h=rc.bottom.max(1);
+    let scale=(w as f32/200.0).min(h as f32/210.0);
+    let yy=|v:i32| v*h/210;
     let brush=CreateSolidBrush(bg);FillRect(dc,&rc,brush);DeleteObject(brush as _);
     if border!=0{
      let pen=CreatePen(PS_SOLID,2,border);let old=SelectObject(dc,pen as _);
      let nullbrush=GetStockObject(NULL_BRUSH as i32);let oldbrush=SelectObject(dc,nullbrush);
-     RoundRect(dc,1,1,199,209,30,30);
+     RoundRect(dc,1,1,w-1,h-1,30,30);
      SelectObject(dc,oldbrush);SelectObject(dc,old);DeleteObject(pen as _);
     }
     SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,0x00ffffff);
     let(y,m,d)=crate::ty_now();
     // IranNastaliq when installed; Windows GDI falls back when absent.
-    let font=CreateFontW(-26,0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("IranNastaliq").as_ptr());
+    let font=CreateFontW(-((26.0*scale).round() as i32).max(1),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("IranNastaliq 3.09").as_ptr());
     let old=SelectObject(dc,font as _);
-    let mut header=wide(crate::weekday(y,m,d));let mut head=RECT{left:8,top:11,right:192,bottom:60};
+    let mut header=wide(crate::weekday(y,m,d));let mut head=RECT{left:8,top:yy(11),right:w-8,bottom:yy(60)};
     DrawTextW(dc,header.as_mut_ptr(),-1,&mut head,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING);
-    let mut footer=wide(&format!("{} {}",MONTHS[(m-1)as usize],pd(y)));let mut foot=RECT{left:8,top:155,right:192,bottom:205};
+    let mut footer=wide(&format!("{} {}",MONTHS[(m-1)as usize],pd(y)));let mut foot=RECT{left:8,top:yy(155),right:w-8,bottom:yy(205)};
     DrawTextW(dc,footer.as_mut_ptr(),-1,&mut foot,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING);
     SelectObject(dc,old);DeleteObject(font as _);
     // v2.5.102: use the same IranNastaliq face as the widget header/footer.
     // Draw the complete date as one shaped RTL string, not separate glyphs:
     // Nastaliq glyph shaping and spacing must be handled by Windows GDI.
-    if d >= 10 {
-      let big=CreateFontW(-70,0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("IranNastaliq").as_ptr());
+    {
+      let big=CreateFontW(-((70.0*scale).round() as i32).max(1),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("IranNastaliq 3.09").as_ptr());
       let previous=SelectObject(dc,big as _);
       let mut day=wide(&pd(d));
-      let mut dr=RECT{left:8,top:51,right:192,bottom:161};
+      let mut dr=RECT{left:8,top:yy(51),right:w-8,bottom:yy(161)};
       DrawTextW(dc,day.as_mut_ptr(),-1,&mut dr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING|DT_NOPREFIX);
       SelectObject(dc,previous);DeleteObject(big as _);
-    } else {
-      // Preserve approved single-digit Tahoma styling.
-      let single=CreateFontW(-82,0,0,0,FW_BOLD as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Tahoma").as_ptr());
-      let previous=SelectObject(dc,single as _);
-      let mut day=wide(&pd(d));
-      let mut dr=RECT{left:8,top:48,right:192,bottom:156};
-      DrawTextW(dc,day.as_mut_ptr(),-1,&mut dr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING|DT_NOPREFIX);
-      SelectObject(dc,previous);DeleteObject(single as _);
     }
    }
    EndPaint(hwnd,&ps);0
@@ -359,14 +395,25 @@ pub fn start_desktop_widget(request:Arc<AtomicU64>){
   prefs.theme=prefs.theme.min(9);
   prefs.opacity=prefs.opacity.max(75);
   // Clamp saved position to the current desktop after display changes.
-  let sw=GetSystemMetrics(SM_CXSCREEN);let sh=GetSystemMetrics(SM_CYSCREEN);
-  prefs.x=prefs.x.clamp(0,(sw-200).max(0));prefs.y=prefs.y.clamp(0,(sh-210).max(0));
-  let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_LAYERED,class.as_ptr(),wide("Sushi Desktop Widget").as_ptr(),WS_POPUP|WS_VISIBLE,prefs.x,prefs.y,200,210,std::ptr::null_mut(),std::ptr::null_mut(),instance,std::ptr::null());
+  let sx=GetSystemMetrics(SM_XVIRTUALSCREEN);let sy=GetSystemMetrics(SM_YVIRTUALSCREEN);
+  let sw=GetSystemMetrics(SM_CXVIRTUALSCREEN);let sh=GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  prefs.width=prefs.width.clamp(MIN_W,sw.max(MIN_W));prefs.height=prefs.height.clamp(MIN_H,sh.max(MIN_H));
+  prefs.x=prefs.x.clamp(sx,sx+(sw-prefs.width).max(0));prefs.y=prefs.y.clamp(sy,sy+(sh-prefs.height).max(0));
+  let rect=RECT{left:prefs.x,top:prefs.y,right:prefs.x+prefs.width,bottom:prefs.y+prefs.height};
+  let monitor=MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST);
+  let mut info:MONITORINFO=std::mem::zeroed();info.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
+  if GetMonitorInfoW(monitor,&mut info)!=0 {
+   let r=info.rcMonitor;
+   prefs.width=prefs.width.min((r.right-r.left).max(MIN_W));prefs.height=prefs.height.min((r.bottom-r.top).max(MIN_H));
+   prefs.x=prefs.x.clamp(r.left,(r.right-prefs.width).max(r.left));prefs.y=prefs.y.clamp(r.top,(r.bottom-prefs.height).max(r.top));
+  }
+  let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_LAYERED,class.as_ptr(),wide("Sushi Desktop Widget").as_ptr(),WS_POPUP|WS_VISIBLE,prefs.x,prefs.y,prefs.width,prefs.height,std::ptr::null_mut(),std::ptr::null_mut(),instance,std::ptr::null());
   if hwnd.is_null(){crate::diagnostic_log("DESKTOP_WIDGET create failed");return;}
-  let mut state=Box::new(WidgetState{request,prefs,brush:std::ptr::null_mut(),drag:false,drag_x:0,drag_y:0,origin_x:0,origin_y:0});
+  let mut state=Box::new(WidgetState{request,prefs,brush:std::ptr::null_mut(),drag:false,drag_x:0,drag_y:0,origin_x:0,origin_y:0,origin_w:0,origin_h:0,edges:0});
   SetWindowLongPtrW(hwnd,GWLP_USERDATA,(&mut *state as *mut WidgetState) as isize);
-  SetWindowRgn(hwnd,CreateRoundRectRgn(0,0,200,210,30,30),1);
+  widget_region(hwnd,state.prefs.width,state.prefs.height);
   apply_widget_style(hwnd,&state.prefs);ShowWindow(hwnd,SW_SHOW);
+  persist_geometry(hwnd,&mut state);
   let mut last=crate::ty_now();loop{
    let mut msg:MSG=std::mem::zeroed();while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0{if msg.message==WM_QUIT{return;}TranslateMessage(&msg);DispatchMessageW(&msg);}
    let now=crate::ty_now();if now!=last{last=now;InvalidateRect(hwnd,std::ptr::null(),1);}

@@ -1,0 +1,1 @@
+Persistent widget geometry: atomic settings replacement, shutdown save, monitor-aware restore. Existing drag-release save and resize retained. Windows build and restart test pending. Font supplied separately.

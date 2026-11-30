@@ -38,7 +38,7 @@ const BLUE:Color32=Color32::from_rgb(36,112,240);
 #[cfg(windows)]
 fn restore_native_window(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SetForegroundWindow,SW_SHOW,SW_RESTORE};
- let title:Vec<u16>="Sushi Calendar v2.5.102\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.119\0".encode_utf16().collect();
  unsafe{
   let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());
   if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOW);ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}
@@ -47,7 +47,7 @@ fn restore_native_window(){
 #[cfg(windows)]
 fn hide_main_native(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_HIDE};
- let title=wstr("Sushi Calendar v2.5.102");
+ let title=wstr("Sushi Calendar v2.5.119");
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_HIDE);}}
 }
 #[cfg(not(windows))]
@@ -55,7 +55,7 @@ fn restore_native_window(){}
 #[cfg(windows)]
 fn wake_native_window_for_mini(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_SHOWNOACTIVATE};
- let title:Vec<u16>="Sushi Calendar v2.5.102\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.119\0".encode_utf16().collect();
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOWNOACTIVATE);}}
 }
 #[cfg(not(windows))]
@@ -85,7 +85,123 @@ fn fonts(ctx:&egui::Context){
    ctx.set_fonts(f);break}
  }
 }
+
+// v2.5.119: draw the whole Persian date through Windows GDI, which handles
+// Nastaliq joining/shaping. Supersampling improves readability at 16x16.
+#[cfg(windows)]
+fn tray_nastaliq_icon(day:u32)->Option<Icon>{
+ use windows_sys::Win32::Graphics::Gdi::{
+  CreateCompatibleDC,DeleteDC,CreateDIBSection,DeleteObject,SelectObject,
+  CreateFontW,GetTextFaceW,SetBkMode,SetTextColor,SetBkColor,
+  BITMAPINFO,BITMAPINFOHEADER,BI_RGB,DIB_RGB_COLORS,
+  DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+  ANTIALIASED_QUALITY,DEFAULT_PITCH,FW_NORMAL,TRANSPARENT,
+
+ };
+ // DrawTextW is linked directly to user32 to avoid SDK module path differences.
+ #[link(name = "user32")]
+ extern "system" {
+  fn DrawTextW(hdc: *mut std::ffi::c_void, text: *const u16, len: i32,
+               rect: *mut windows_sys::Win32::Foundation::RECT, format: u32) -> i32;
+ }
+ const DT_CENTER: u32 = 0x00000001;
+ const DT_VCENTER: u32 = 0x00000004;
+ const DT_SINGLELINE: u32 = 0x00000020;
+ use windows_sys::Win32::Foundation::RECT;
+ const N:i32=192;
+ unsafe{
+  let dc=CreateCompatibleDC(std::ptr::null_mut());
+  if dc.is_null(){return None;}
+  let mut bmi:BITMAPINFO=std::mem::zeroed();
+  bmi.bmiHeader.biSize=std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+  bmi.bmiHeader.biWidth=N;
+  bmi.bmiHeader.biHeight=-N; // top-down pixels
+  bmi.bmiHeader.biPlanes=1;
+  bmi.bmiHeader.biBitCount=32;
+  bmi.bmiHeader.biCompression=BI_RGB;
+  let mut bits: *mut std::ffi::c_void=std::ptr::null_mut();
+  let bitmap=CreateDIBSection(dc,&bmi,DIB_RGB_COLORS,&mut bits,std::ptr::null_mut(),0);
+  if bitmap.is_null() || bits.is_null(){DeleteDC(dc);return None;}
+  let old_bitmap=SelectObject(dc,bitmap as _);
+  let face:Vec<u16>="IranNastaliq 3.09\0".encode_utf16().collect();
+  let font=CreateFontW(-64,0,0,0,FW_NORMAL as i32,0,0,0,
+   DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,
+   ANTIALIASED_QUALITY as u32,DEFAULT_PITCH as u32,face.as_ptr());
+  if font.is_null(){
+   SelectObject(dc,old_bitmap);DeleteObject(bitmap as _);DeleteDC(dc);return None;
+  }
+  let old_font=SelectObject(dc,font as _);
+  let mut actual=[0u16;64];
+  let len=GetTextFaceW(dc,actual.len() as i32,actual.as_mut_ptr());
+  let actual_face=String::from_utf16_lossy(&actual[..(len.max(0) as usize).min(63)]);
+  if !actual_face.trim_end_matches('\0').eq_ignore_ascii_case("IranNastaliq 3.09"){
+   SelectObject(dc,old_font);DeleteObject(font as _);
+   SelectObject(dc,old_bitmap);DeleteObject(bitmap as _);DeleteDC(dc);return None;
+  }
+  let pixels=std::slice::from_raw_parts_mut(bits as *mut u8,(N*N*4) as usize);
+  pixels.fill(0);
+  SetBkMode(dc,TRANSPARENT as i32);
+  SetBkColor(dc,0);
+  SetTextColor(dc,0x00ffffff);
+  let digits=pd(day);
+  let utf16:Vec<u16>=digits.encode_utf16().collect();
+  // Nastaliq has a high ascender and a low, sloping baseline.
+  // Leave generous vertical margins to avoid clipping.
+  let mut rect=RECT{left:0,top:0,right:N,bottom:N};
+  DrawTextW(dc,utf16.as_ptr(),utf16.len() as i32,&mut rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+  // Find the actual drawn glyph bounds and fit them to a 15x15 tray area.
+  // This avoids the large empty margins built into Nastaliq font metrics.
+  let mut min_x=192usize;let mut min_y=192usize;
+  let mut max_x=0usize;let mut max_y=0usize;
+  for y in 0..192usize{for x in 0..192usize{
+   let k=(y*192+x)*4;
+   if pixels[k].max(pixels[k+1]).max(pixels[k+2])>12{
+    min_x=min_x.min(x);min_y=min_y.min(y);
+    max_x=max_x.max(x);max_y=max_y.max(y);
+   }
+  }}
+  let mut rgba=vec![0u8;16*16*4];
+  if min_x<=max_x && min_y<=max_y{
+   let glyph_w=(max_x-min_x+1) as f32;
+   let glyph_h=(max_y-min_y+1) as f32;
+   let scale=(14.0/glyph_w).min(11.0/glyph_h);
+   let dest_w=glyph_w*scale;let dest_h=glyph_h*scale;
+   let offset_x=(16.0-dest_w)*0.5;
+   let offset_y=(16.0-dest_h)*0.5;
+   for y in 0..16usize{for x in 0..16usize{
+    let mut coverage=0u32;
+    for sy in 0..4usize{for sx in 0..4usize{
+     let dx=x as f32+(sx as f32+0.5)/4.0;
+     let dy=y as f32+(sy as f32+0.5)/4.0;
+     let source_x=(dx-offset_x)/scale+min_x as f32;
+     let source_y=(dy-offset_y)/scale+min_y as f32;
+     if source_x>=min_x as f32 && source_x<(max_x+1) as f32 &&
+        source_y>=min_y as f32 && source_y<(max_y+1) as f32{
+      let ix=(source_x as usize).min(191);
+      let iy=(source_y as usize).min(191);
+      let k=(iy*192+ix)*4;
+      coverage+=pixels[k].max(pixels[k+1]).max(pixels[k+2]) as u32;
+     }
+    }}
+    let k=(y*16+x)*4;
+    rgba[k]=255;rgba[k+1]=255;rgba[k+2]=255;
+    rgba[k+3]=(coverage/16) as u8;
+   }}
+  }
+  SelectObject(dc,old_font);DeleteObject(font as _);
+  SelectObject(dc,old_bitmap);DeleteObject(bitmap as _);DeleteDC(dc);
+  if !rgba.chunks_exact(4).any(|px|px[3]>0){return None;}
+  Icon::from_rgba(rgba,16,16).ok()
+ }
+}
+
 fn tray_day_icon(day:u32)->Option<Icon>{
+ #[cfg(windows)]
+ if let Some(icon)=tray_nastaliq_icon(day){return Some(icon);}
+ tray_day_icon_fallback(day)
+}
+
+fn tray_day_icon_fallback(day:u32)->Option<Icon>{
  // 16x16 Windows tray icon: render bold Persian digits directly at native size.
  // Persian zero is drawn as a proper oval, rather than the tiny dot in many fonts.
  let font_bytes = fs::read(r"C:\Windows\Fonts\tahomabd.ttf")
@@ -95,7 +211,7 @@ fn tray_day_icon(day:u32)->Option<Icon>{
  let font=fontdue::Font::from_bytes(font_bytes,fontdue::FontSettings::default()).ok()?;
  let persian=pd(day);
  let digits:Vec<char>=persian.chars().collect();
- let size=14.0f32; // Fit full-height Persian digits into the native 16px tray icon.
+ let size=11.0f32; // Fit full-height Persian digits into the native 16px tray icon.
  let mut glyphs:Vec<(usize,usize,Vec<u8>,bool)>=Vec::new();
  for c in digits{
   if c=='۰'{
@@ -224,7 +340,7 @@ fn wstr(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
 #[cfg(windows)]
 unsafe fn native_note_create()->windows_sys::Win32::Foundation::HWND{
  use windows_sys::Win32::UI::WindowsAndMessaging::*;
- let title=wstr("Sushi Calendar v2.5.102");
+ let title=wstr("Sushi Calendar v2.5.119");
  let parent=FindWindowW(std::ptr::null(),title.as_ptr());
  if parent.is_null(){return std::ptr::null_mut();}
  // Load the system RichEdit implementation for per-paragraph formatting.
@@ -766,8 +882,24 @@ impl eframe::App for App{
    }
  }
 }
+#[cfg(windows)]
+struct PrivateFont(*mut std::ffi::c_void);
+#[cfg(windows)]
+impl Drop for PrivateFont {
+ fn drop(&mut self) { unsafe { windows_sys::Win32::Graphics::Gdi::RemoveFontMemResourceEx(self.0); } }
+}
+#[cfg(windows)]
+fn load_private_font() -> Option<PrivateFont> {
+ let path=std::env::current_exe().ok()?.parent()?.join("IranNastaliq-v309-Regular.ttf");
+ let mut bytes=fs::read(path).ok()?;
+ let size=u32::try_from(bytes.len()).ok()?;
+ let mut count=0u32;
+ let handle=unsafe { windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(bytes.as_mut_ptr().cast(),size,std::ptr::null_mut(),&mut count) };
+ if handle.is_null(){None}else{Some(PrivateFont(handle))}
+}
 fn main(){
- diagnostic_log("START Sushi Calendar 2.5.102");
+ #[cfg(windows)] let _private_font=load_private_font();
+ diagnostic_log("START Sushi Calendar 2.5.119");
  let startup_launch=std::env::args().any(|arg|arg=="--startup" || arg=="--tray" || arg=="--hidden");
  #[cfg(windows)] let _single_guard=match single_instance_guard(startup_launch){Some(g)=>g,None=>return};
  #[cfg(windows)] if startup_launch {
@@ -782,4 +914,4 @@ fn main(){
    }
   });
  }
- let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.102",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
+ let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.119",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}

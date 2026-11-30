@@ -1,0 +1,1 @@
+Free Resize: drag edges/corners; drag center to move. Right click Lock Widget or Reset Size. Existing preferences migrate with default dimensions 200x210. Private font: place your own IranNastaliq-v309-Regular.ttf beside build.bat as in v117. Windows build and runtime testing pending.
