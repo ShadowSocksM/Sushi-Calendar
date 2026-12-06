@@ -38,7 +38,7 @@ const BLUE:Color32=Color32::from_rgb(36,112,240);
 #[cfg(windows)]
 fn restore_native_window(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SetForegroundWindow,SW_SHOW,SW_RESTORE};
- let title:Vec<u16>="Sushi Calendar v2.5.119\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.120\0".encode_utf16().collect();
  unsafe{
   let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());
   if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOW);ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}
@@ -47,7 +47,7 @@ fn restore_native_window(){
 #[cfg(windows)]
 fn hide_main_native(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_HIDE};
- let title=wstr("Sushi Calendar v2.5.119");
+ let title=wstr("Sushi Calendar v2.5.120");
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_HIDE);}}
 }
 #[cfg(not(windows))]
@@ -55,7 +55,7 @@ fn restore_native_window(){}
 #[cfg(windows)]
 fn wake_native_window_for_mini(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_SHOWNOACTIVATE};
- let title:Vec<u16>="Sushi Calendar v2.5.119\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.120\0".encode_utf16().collect();
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOWNOACTIVATE);}}
 }
 #[cfg(not(windows))]
@@ -86,7 +86,7 @@ fn fonts(ctx:&egui::Context){
  }
 }
 
-// v2.5.119: draw the whole Persian date through Windows GDI, which handles
+// v2.5.120: draw the whole Persian date through Windows GDI, which handles
 // Nastaliq joining/shaping. Supersampling improves readability at 16x16.
 #[cfg(windows)]
 fn tray_nastaliq_icon(day:u32)->Option<Icon>{
@@ -164,7 +164,7 @@ fn tray_nastaliq_icon(day:u32)->Option<Icon>{
   if min_x<=max_x && min_y<=max_y{
    let glyph_w=(max_x-min_x+1) as f32;
    let glyph_h=(max_y-min_y+1) as f32;
-   let scale=(14.0/glyph_w).min(11.0/glyph_h);
+   let scale=(15.0/glyph_w).min(14.0/glyph_h);
    let dest_w=glyph_w*scale;let dest_h=glyph_h*scale;
    let offset_x=(16.0-dest_w)*0.5;
    let offset_y=(16.0-dest_h)*0.5;
@@ -185,7 +185,7 @@ fn tray_nastaliq_icon(day:u32)->Option<Icon>{
     }}
     let k=(y*16+x)*4;
     rgba[k]=255;rgba[k+1]=255;rgba[k+2]=255;
-    rgba[k+3]=(coverage/16) as u8;
+    rgba[k+3]=((coverage/16) as f32 / 255.0).powf(0.82).mul_add(255.0,0.0).round() as u8;
    }}
   }
   SelectObject(dc,old_font);DeleteObject(font as _);
@@ -211,7 +211,7 @@ fn tray_day_icon_fallback(day:u32)->Option<Icon>{
  let font=fontdue::Font::from_bytes(font_bytes,fontdue::FontSettings::default()).ok()?;
  let persian=pd(day);
  let digits:Vec<char>=persian.chars().collect();
- let size=11.0f32; // Fit full-height Persian digits into the native 16px tray icon.
+ let size=14.0f32; // Fit full-height Persian digits into the native 16px tray icon.
  let mut glyphs:Vec<(usize,usize,Vec<u8>,bool)>=Vec::new();
  for c in digits{
   if c=='۰'{
@@ -232,6 +232,21 @@ fn tray_day_icon_fallback(day:u32)->Option<Icon>{
   }
  }
  let gap=1usize;
+ // Fit the complete fallback date into the icon without clipping.
+ let raw_w=glyphs.iter().map(|(w,_,_,_)|*w).sum::<usize>()+gap*glyphs.len().saturating_sub(1);
+ let raw_h=glyphs.iter().map(|(_,h,_,_)|*h).max().unwrap_or(1);
+ if raw_w>15 || raw_h>14 {
+  let scale=(15.0/raw_w.max(1) as f32).min(14.0/raw_h.max(1) as f32);
+  for (w,h,bm,_) in &mut glyphs {
+   if *w==0 || *h==0 {continue;}
+   let nw=((*w as f32*scale).floor() as usize).max(1);
+   let nh=((*h as f32*scale).floor() as usize).max(1);
+   if let Some(img)=image::GrayImage::from_raw(*w as u32,*h as u32,std::mem::take(bm)) {
+    *bm=image::imageops::resize(&img,nw as u32,nh as u32,image::imageops::FilterType::Triangle).into_raw();
+    *w=nw;*h=nh;
+   }
+  }
+ }
  let total_w=glyphs.iter().map(|(w,_,_,_)|*w).sum::<usize>()+gap*glyphs.len().saturating_sub(1);
  let max_h=glyphs.iter().map(|(_,h,_,_)|*h).max().unwrap_or(1);
  let mut rgba=vec![0u8;16*16*4];
@@ -340,7 +355,7 @@ fn wstr(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
 #[cfg(windows)]
 unsafe fn native_note_create()->windows_sys::Win32::Foundation::HWND{
  use windows_sys::Win32::UI::WindowsAndMessaging::*;
- let title=wstr("Sushi Calendar v2.5.119");
+ let title=wstr("Sushi Calendar v2.5.120");
  let parent=FindWindowW(std::ptr::null(),title.as_ptr());
  if parent.is_null(){return std::ptr::null_mut();}
  // Load the system RichEdit implementation for per-paragraph formatting.
@@ -890,18 +905,31 @@ impl Drop for PrivateFont {
 }
 #[cfg(windows)]
 fn load_private_font() -> Option<PrivateFont> {
- let path=std::env::current_exe().ok()?.parent()?.join("IranNastaliq-v309-Regular.ttf");
- let mut bytes=fs::read(path).ok()?;
- let size=u32::try_from(bytes.len()).ok()?;
- let mut count=0u32;
- let handle=unsafe { windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(bytes.as_mut_ptr().cast(),size,std::ptr::null_mut(),&mut count) };
- if handle.is_null(){None}else{Some(PrivateFont(handle))}
+ let exe=std::env::current_exe().ok()?;
+ let mut candidates=vec![exe.parent()?.join("IranNastaliq-v309-Regular.ttf")];
+ if let Some(dir)=dirs::data_dir(){candidates.push(dir.join("SushiCalendar").join("IranNastaliq-v309-Regular.ttf"));}
+ for path in candidates {
+  let Ok(mut bytes)=fs::read(path) else {continue;};
+  let Ok(size)=u32::try_from(bytes.len()) else {continue;};
+  let mut count=0u32;
+  let handle=unsafe { windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(bytes.as_mut_ptr().cast(),size,std::ptr::null_mut(),&mut count) };
+  if !handle.is_null(){diagnostic_log("FONT private registration succeeded");return Some(PrivateFont(handle));}
+  diagnostic_log("FONT private registration failed");
+ }
+ diagnostic_log("FONT private file unavailable; trying installed font or fallback");
+ None
 }
 fn main(){
- #[cfg(windows)] let _private_font=load_private_font();
- diagnostic_log("START Sushi Calendar 2.5.119");
+ diagnostic_log("START Sushi Calendar 2.5.120");
  let startup_launch=std::env::args().any(|arg|arg=="--startup" || arg=="--tray" || arg=="--hidden");
  #[cfg(windows)] let _single_guard=match single_instance_guard(startup_launch){Some(g)=>g,None=>return};
+ #[cfg(windows)] let _private_font=load_private_font();
+ #[cfg(windows)] if std::env::args().any(|arg|arg=="--font-check") {
+  for day in 1..=31 {
+   diagnostic_log(&format!("FONT_CHECK day={} nastaliq={} fallback={}",day,tray_nastaliq_icon(day).is_some(),tray_day_icon_fallback(day).is_some()));
+  }
+  return;
+ }
  #[cfg(windows)] if startup_launch {
   STARTUP_HIDDEN.store(true,Ordering::SeqCst);
   // Win10 can show a GUI startup window despite the initial viewport visibility flag.
@@ -914,4 +942,4 @@ fn main(){
    }
   });
  }
- let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.119",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
+ let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.120",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
