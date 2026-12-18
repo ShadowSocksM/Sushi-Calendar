@@ -1,0 +1,14 @@
+[ ] Close v2.5.120 (Exit from tray); build v2.5.121 with build.bat.
+[ ] Start on Windows Light mode: tray digits black.
+[ ] Change Windows to Dark mode without exiting: tray digits white.
+[ ] Change back to Light mode while the main window is hidden: tray digits black.
+[ ] Windows Custom mode: toggle Windows mode independently of app mode.
+[ ] Verify Nastaliq size, spacing and shape match v2.5.120.
+[ ] Verify font fallback in both themes on a test PC without the font.
+[ ] Close all instances; --font-check: review 62 log entries (31 days per theme).
+    This validates creation of icons, not their visual appearance.
+[ ] Test midnight/date rollover and tooltip update in both modes.
+[ ] Verify widget resize, position, popup, notes and reminders are unchanged.
+[ ] Repeat on Windows 10 and Windows 11; test 100/125/150/200% DPI.
+[ ] Review accent-color or high-contrast settings separately.
+[ ] Build and test Portable and Setup; publish only after approval.

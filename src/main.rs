@@ -38,7 +38,7 @@ const BLUE:Color32=Color32::from_rgb(36,112,240);
 #[cfg(windows)]
 fn restore_native_window(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SetForegroundWindow,SW_SHOW,SW_RESTORE};
- let title:Vec<u16>="Sushi Calendar v2.5.120\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.121\0".encode_utf16().collect();
  unsafe{
   let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());
   if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOW);ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}
@@ -47,7 +47,7 @@ fn restore_native_window(){
 #[cfg(windows)]
 fn hide_main_native(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_HIDE};
- let title=wstr("Sushi Calendar v2.5.120");
+ let title=wstr("Sushi Calendar v2.5.121");
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_HIDE);}}
 }
 #[cfg(not(windows))]
@@ -55,7 +55,7 @@ fn restore_native_window(){}
 #[cfg(windows)]
 fn wake_native_window_for_mini(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_SHOWNOACTIVATE};
- let title:Vec<u16>="Sushi Calendar v2.5.120\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.121\0".encode_utf16().collect();
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOWNOACTIVATE);}}
 }
 #[cfg(not(windows))]
@@ -70,6 +70,25 @@ fn diagnostic_log(message:&str){
  }}
 }
 fn ty_now()->(i32,u32,u32){let n=Local::now();g2j(n.year(),n.month(),n.day())}
+
+// The system theme controls the taskbar; AppsUseLightTheme controls app windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayTheme { Light, Dark }
+impl TrayTheme {
+ fn ink(self)->u8 { match self { Self::Light=>0, Self::Dark=>255 } }
+}
+
+#[cfg(windows)]
+fn read_tray_theme()->Option<TrayTheme>{
+ use winreg::{enums::*,RegKey};
+ let key=RegKey::predef(HKEY_CURRENT_USER)
+  .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",KEY_READ).ok()?;
+ let value:u32=key.get_value("SystemUsesLightTheme").ok()?;
+ match value { 0=>Some(TrayTheme::Dark), 1=>Some(TrayTheme::Light), _=>None }
+}
+#[cfg(not(windows))]
+fn read_tray_theme()->Option<TrayTheme>{None}
+
 fn pd<T:ToString>(v:T)->String{
  v.to_string().chars().map(|c|match c{'0'=>'۰','1'=>'۱','2'=>'۲','3'=>'۳','4'=>'۴','5'=>'۵','6'=>'۶','7'=>'۷','8'=>'۸','9'=>'۹',x=>x}).collect()
 }
@@ -89,7 +108,7 @@ fn fonts(ctx:&egui::Context){
 // v2.5.120: draw the whole Persian date through Windows GDI, which handles
 // Nastaliq joining/shaping. Supersampling improves readability at 16x16.
 #[cfg(windows)]
-fn tray_nastaliq_icon(day:u32)->Option<Icon>{
+fn tray_nastaliq_icon(day:u32,theme:TrayTheme)->Option<Icon>{
  use windows_sys::Win32::Graphics::Gdi::{
   CreateCompatibleDC,DeleteDC,CreateDIBSection,DeleteObject,SelectObject,
   CreateFontW,GetTextFaceW,SetBkMode,SetTextColor,SetBkColor,
@@ -142,6 +161,8 @@ fn tray_nastaliq_icon(day:u32)->Option<Icon>{
   pixels.fill(0);
   SetBkMode(dc,TRANSPARENT as i32);
   SetBkColor(dc,0);
+  // Keep the GDI source white on black: its intensity is the alpha mask.
+  // Recolor only the output RGB, so black digits retain exactly the same shape.
   SetTextColor(dc,0x00ffffff);
   let digits=pd(day);
   let utf16:Vec<u16>=digits.encode_utf16().collect();
@@ -184,7 +205,8 @@ fn tray_nastaliq_icon(day:u32)->Option<Icon>{
      }
     }}
     let k=(y*16+x)*4;
-    rgba[k]=255;rgba[k+1]=255;rgba[k+2]=255;
+    let ink=theme.ink();
+    rgba[k]=ink;rgba[k+1]=ink;rgba[k+2]=ink;
     rgba[k+3]=((coverage/16) as f32 / 255.0).powf(0.82).mul_add(255.0,0.0).round() as u8;
    }}
   }
@@ -195,13 +217,13 @@ fn tray_nastaliq_icon(day:u32)->Option<Icon>{
  }
 }
 
-fn tray_day_icon(day:u32)->Option<Icon>{
+fn tray_day_icon(day:u32,theme:TrayTheme)->Option<Icon>{
  #[cfg(windows)]
- if let Some(icon)=tray_nastaliq_icon(day){return Some(icon);}
- tray_day_icon_fallback(day)
+ if let Some(icon)=tray_nastaliq_icon(day,theme){return Some(icon);}
+ tray_day_icon_fallback(day,theme)
 }
 
-fn tray_day_icon_fallback(day:u32)->Option<Icon>{
+fn tray_day_icon_fallback(day:u32,theme:TrayTheme)->Option<Icon>{
  // 16x16 Windows tray icon: render bold Persian digits directly at native size.
  // Persian zero is drawn as a proper oval, rather than the tiny dot in many fonts.
  let font_bytes = fs::read(r"C:\Windows\Fonts\tahomabd.ttf")
@@ -260,7 +282,8 @@ fn tray_day_icon_fallback(day:u32)->Option<Icon>{
    let x=xoff+gx;let y=yoff+gy+if is_zero { zero_offset } else { 0 };
    if x<16 && y<16{
     let i=(y*16+x)*4;
-    rgba[i]=255;rgba[i+1]=255;rgba[i+2]=255;
+    let ink=theme.ink();
+    rgba[i]=ink;rgba[i+1]=ink;rgba[i+2]=ink;
     rgba[i+3]=rgba[i+3].max(bm[gy*w+gx]);
    }
   }}
@@ -269,9 +292,9 @@ fn tray_day_icon_fallback(day:u32)->Option<Icon>{
  Icon::from_rgba(rgba,16,16).ok()
 }
 
-fn tray()->Option<(TrayIcon,MenuId,MenuId,MenuId,MenuId)>{
- let n=Local::now();let(y,m,d)=g2j(n.year(),n.month(),n.day());
- let icon=tray_day_icon(d)?;
+fn tray(date:(i32,u32,u32),theme:TrayTheme)->Option<(TrayIcon,MenuId,MenuId,MenuId,MenuId)>{
+ let (y,m,d)=date;
+ let icon=tray_day_icon(d,theme)?;
  let menu=Menu::new();
  let open=MenuItem::new("Open Sushi Calendar",true,None);
  let today=MenuItem::new("Today",true,None);
@@ -355,7 +378,7 @@ fn wstr(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
 #[cfg(windows)]
 unsafe fn native_note_create()->windows_sys::Win32::Foundation::HWND{
  use windows_sys::Win32::UI::WindowsAndMessaging::*;
- let title=wstr("Sushi Calendar v2.5.120");
+ let title=wstr("Sushi Calendar v2.5.121");
  let parent=FindWindowW(std::ptr::null(),title.as_ptr());
  if parent.is_null(){return std::ptr::null_mut();}
  // Load the system RichEdit implementation for per-paragraph formatting.
@@ -567,27 +590,45 @@ impl App{
   // The tray owner checks the wall-clock date independently of that viewport.
   let (ids_tx,ids_rx)=std::sync::mpsc::sync_channel(1);
   std::thread::spawn(move||{
-   let result=tray();
+   let initial_date=ty_now();
+   // If Windows has no readable setting, preserve the original white icon.
+   let initial_theme=read_tray_theme().unwrap_or(TrayTheme::Dark);
+   let result=tray(initial_date,initial_theme);
    let ids=result.as_ref().map(|(_,a,b,c,d)|(a.clone(),b.clone(),c.clone(),d.clone()));
    let _=ids_tx.send(ids);
    let Some((tr,_,_,_,_))=result else {diagnostic_log("TRAY_OWNER creation failed");return};
-   let mut last=ty_now();
-   diagnostic_log(&format!("TRAY_OWNER started date={:?}",last));
+   diagnostic_log(&format!("TRAY_OWNER started date={:?} theme={:?}",initial_date,initial_theme));
    #[cfg(windows)] unsafe {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW,TranslateMessage,DispatchMessageW,MSG,PM_REMOVE};
+    // Keep theme refresh independent of the hidden main viewport, like date refresh.
+    let mut last_icon=(initial_date,initial_theme);
+    let mut last_tip_date=initial_date;
+    let mut current_theme=initial_theme;
+    let mut theme_checked_at=std::time::Instant::now();
     loop {
      let mut msg:MSG=std::mem::zeroed();
      while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0 {
       TranslateMessage(&msg);DispatchMessageW(&msg);
      }
      let current=ty_now();
-     if current!=last {
+     if theme_checked_at.elapsed()>=std::time::Duration::from_secs(1) {
+      // Retain the last known theme on a transient registry read failure.
+      if let Some(theme)=read_tray_theme(){current_theme=theme;}
+      theme_checked_at=std::time::Instant::now();
+     }
+     let current_icon=(current,current_theme);
+     if current_icon!=last_icon {
+      let icon_ok=tray_day_icon(current.2,current_theme).map(|ic|tr.set_icon(Some(ic)).is_ok()).unwrap_or(false);
+      diagnostic_log(&format!("TRAY_OWNER icon {:?} -> {:?}; applied={}",last_icon,current_icon,icon_ok));
+      // Retry automatically if the shell did not accept the new icon.
+      if icon_ok {last_icon=current_icon;}
+     }
+     if current!=last_tip_date {
       let (yy,mm,dd)=current;
-      let icon_ok=tray_day_icon(dd).map(|ic|tr.set_icon(Some(ic)).is_ok()).unwrap_or(false);
       let tip=format!("\u{202B}{} {} {} {}\u{202C}",weekday(yy,mm,dd),pd(dd),MONTHS[(mm-1)as usize],pd(yy));
       let tip_ok=tr.set_tooltip(Some(tip)).is_ok();
-      diagnostic_log(&format!("TRAY_OWNER date {:?} -> {:?}; icon={} tooltip={}",last,current,icon_ok,tip_ok));
-      if icon_ok {last=current;}
+      diagnostic_log(&format!("TRAY_OWNER tooltip {:?} -> {:?}; applied={}",last_tip_date,current,tip_ok));
+      if tip_ok {last_tip_date=current;}
      }
      std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -920,13 +961,15 @@ fn load_private_font() -> Option<PrivateFont> {
  None
 }
 fn main(){
- diagnostic_log("START Sushi Calendar 2.5.120");
+ diagnostic_log("START Sushi Calendar 2.5.121");
  let startup_launch=std::env::args().any(|arg|arg=="--startup" || arg=="--tray" || arg=="--hidden");
  #[cfg(windows)] let _single_guard=match single_instance_guard(startup_launch){Some(g)=>g,None=>return};
  #[cfg(windows)] let _private_font=load_private_font();
  #[cfg(windows)] if std::env::args().any(|arg|arg=="--font-check") {
-  for day in 1..=31 {
-   diagnostic_log(&format!("FONT_CHECK day={} nastaliq={} fallback={}",day,tray_nastaliq_icon(day).is_some(),tray_day_icon_fallback(day).is_some()));
+  for theme in [TrayTheme::Light,TrayTheme::Dark] {
+   for day in 1..=31 {
+    diagnostic_log(&format!("FONT_CHECK day={} theme={:?} nastaliq={} fallback={}",day,theme,tray_nastaliq_icon(day,theme).is_some(),tray_day_icon_fallback(day,theme).is_some()));
+   }
   }
   return;
  }
@@ -942,4 +985,4 @@ fn main(){
    }
   });
  }
- let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.120",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
+ let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.121",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
