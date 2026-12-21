@@ -1,0 +1,12 @@
+[ ] Close v2.5.121 with Exit, then build v2.5.122 via build.bat.
+[ ] Windows 10: compare same day / theme / scale with v2.5.121; log Classic.
+[ ] Windows 11: compare same day / theme / scale with v2.5.121; log Refined.
+[ ] Verify a regular, readable Nastaliq appearance; also check the fallback.
+[ ] Inspect TRAY_RENDER to distinguish IranNastaliq and fallback font.
+[ ] Test 100%, 125%, 150% and 200% Windows display scaling.
+[ ] Check Light/Dark transitions without restart; test hidden main window.
+[ ] Verify day rollover and tooltip refresh.
+[ ] Close all instances; --font-check covers 31 days x 2 themes.
+[ ] Run cargo test tray_weight_tests (Windows); checks profiles and edge curve.
+[ ] Verify widget, popup, notes, geometry, reminders.
+[ ] Test Portable and Setup on Windows 10 and 11 before publishing.

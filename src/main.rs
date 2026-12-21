@@ -38,7 +38,7 @@ const BLUE:Color32=Color32::from_rgb(36,112,240);
 #[cfg(windows)]
 fn restore_native_window(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SetForegroundWindow,SW_SHOW,SW_RESTORE};
- let title:Vec<u16>="Sushi Calendar v2.5.121\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.122\0".encode_utf16().collect();
  unsafe{
   let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());
   if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOW);ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}
@@ -47,7 +47,7 @@ fn restore_native_window(){
 #[cfg(windows)]
 fn hide_main_native(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_HIDE};
- let title=wstr("Sushi Calendar v2.5.121");
+ let title=wstr("Sushi Calendar v2.5.122");
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_HIDE);}}
 }
 #[cfg(not(windows))]
@@ -55,7 +55,7 @@ fn restore_native_window(){}
 #[cfg(windows)]
 fn wake_native_window_for_mini(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_SHOWNOACTIVATE};
- let title:Vec<u16>="Sushi Calendar v2.5.121\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.122\0".encode_utf16().collect();
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOWNOACTIVATE);}}
 }
 #[cfg(not(windows))]
@@ -89,6 +89,58 @@ fn read_tray_theme()->Option<TrayTheme>{
 #[cfg(not(windows))]
 fn read_tray_theme()->Option<TrayTheme>{None}
 
+// Preserve v2.5.121 exactly on Windows 10. Windows 11 starts at build 22000.
+// If the build cannot be read, use the known-good Classic rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayWeight { Classic, Refined }
+impl TrayWeight {
+ fn from_build(build:Option<u32>)->Self {
+  match build { Some(n) if n>=22000=>Self::Refined, _=>Self::Classic }
+ }
+ fn nastaliq_gamma(self)->f32 {
+  match self { Self::Classic=>0.82, Self::Refined=>1.25 }
+ }
+}
+#[cfg(windows)]
+fn detect_tray_weight()->TrayWeight {
+ use winreg::{enums::*,RegKey};
+ let build=RegKey::predef(HKEY_LOCAL_MACHINE)
+  .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",KEY_READ|KEY_WOW64_64KEY)
+  .ok()
+  .and_then(|key|key.get_value::<String,_>("CurrentBuildNumber").ok())
+  .and_then(|value|value.trim().parse::<u32>().ok());
+ let weight=TrayWeight::from_build(build);
+ diagnostic_log(&format!("TRAY_WEIGHT build={:?} profile={:?}",build,weight));
+ weight
+}
+#[cfg(not(windows))]
+fn detect_tray_weight()->TrayWeight { TrayWeight::Classic }
+
+#[cfg(test)]
+mod tray_weight_tests {
+ use super::TrayWeight;
+ #[test]
+ fn os_profiles() {
+  assert_eq!(TrayWeight::from_build(None),TrayWeight::Classic);
+  assert_eq!(TrayWeight::from_build(Some(19045)),TrayWeight::Classic);
+  assert_eq!(TrayWeight::from_build(Some(21999)),TrayWeight::Classic);
+  assert_eq!(TrayWeight::from_build(Some(22000)),TrayWeight::Refined);
+  assert_eq!(TrayWeight::from_build(Some(26100)),TrayWeight::Refined);
+ }
+ #[test]
+ fn refined_edges_are_lighter_but_solid_strokes_are_preserved() {
+  let classic=TrayWeight::Classic.nastaliq_gamma();
+  let refined=TrayWeight::Refined.nastaliq_gamma();
+  for value in 0..=255 {
+   let coverage=value as f32/255.0;
+   let a=(coverage.powf(classic)*255.0).round() as u8;
+   let b=(coverage.powf(refined)*255.0).round() as u8;
+   assert!(b<=a);
+   if value==0 || value==255 {assert_eq!(a,b);}
+  }
+ }
+}
+
 fn pd<T:ToString>(v:T)->String{
  v.to_string().chars().map(|c|match c{'0'=>'۰','1'=>'۱','2'=>'۲','3'=>'۳','4'=>'۴','5'=>'۵','6'=>'۶','7'=>'۷','8'=>'۸','9'=>'۹',x=>x}).collect()
 }
@@ -108,7 +160,7 @@ fn fonts(ctx:&egui::Context){
 // v2.5.120: draw the whole Persian date through Windows GDI, which handles
 // Nastaliq joining/shaping. Supersampling improves readability at 16x16.
 #[cfg(windows)]
-fn tray_nastaliq_icon(day:u32,theme:TrayTheme)->Option<Icon>{
+fn tray_nastaliq_icon(day:u32,theme:TrayTheme,weight:TrayWeight)->Option<Icon>{
  use windows_sys::Win32::Graphics::Gdi::{
   CreateCompatibleDC,DeleteDC,CreateDIBSection,DeleteObject,SelectObject,
   CreateFontW,GetTextFaceW,SetBkMode,SetTextColor,SetBkColor,
@@ -207,7 +259,8 @@ fn tray_nastaliq_icon(day:u32,theme:TrayTheme)->Option<Icon>{
     let k=(y*16+x)*4;
     let ink=theme.ink();
     rgba[k]=ink;rgba[k+1]=ink;rgba[k+2]=ink;
-    rgba[k+3]=((coverage/16) as f32 / 255.0).powf(0.82).mul_add(255.0,0.0).round() as u8;
+    // Refined: reduce partial-coverage edge pixels, not glyph size or full strokes.
+    rgba[k+3]=((coverage/16) as f32 / 255.0).powf(weight.nastaliq_gamma()).mul_add(255.0,0.0).round() as u8;
    }}
   }
   SelectObject(dc,old_font);DeleteObject(font as _);
@@ -217,19 +270,29 @@ fn tray_nastaliq_icon(day:u32,theme:TrayTheme)->Option<Icon>{
  }
 }
 
-fn tray_day_icon(day:u32,theme:TrayTheme)->Option<Icon>{
+fn tray_day_icon(day:u32,theme:TrayTheme,weight:TrayWeight)->Option<Icon>{
  #[cfg(windows)]
- if let Some(icon)=tray_nastaliq_icon(day,theme){return Some(icon);}
- tray_day_icon_fallback(day,theme)
+ if let Some(icon)=tray_nastaliq_icon(day,theme,weight){
+  diagnostic_log(&format!("TRAY_RENDER day={} theme={:?} profile={:?} font=IranNastaliq",day,theme,weight));
+  return Some(icon);
+ }
+ let icon=tray_day_icon_fallback(day,theme,weight);
+ diagnostic_log(&format!("TRAY_RENDER day={} theme={:?} profile={:?} font=fallback icon={}",day,theme,weight,icon.is_some()));
+ icon
 }
 
-fn tray_day_icon_fallback(day:u32,theme:TrayTheme)->Option<Icon>{
- // 16x16 Windows tray icon: render bold Persian digits directly at native size.
- // Persian zero is drawn as a proper oval, rather than the tiny dot in many fonts.
- let font_bytes = fs::read(r"C:\Windows\Fonts\tahomabd.ttf")
+fn tray_day_icon_fallback(day:u32,theme:TrayTheme,weight:TrayWeight)->Option<Icon>{
+ // 16x16 Windows tray icon: render Persian digits directly at native size.
+ // Keep the entire old font selection chain for Classic.
+ let classic_font=|| fs::read(r"C:\Windows\Fonts\tahomabd.ttf")
   .or_else(|_| fs::read(r"C:\Windows\Fonts\seguisb.ttf"))
-  .or_else(|_| fs::read(r"C:\Windows\Fonts\tahoma.ttf"))
-  .ok()?;
+  .or_else(|_| fs::read(r"C:\Windows\Fonts\tahoma.ttf"));
+ let font_bytes=match weight {
+  TrayWeight::Classic=>classic_font(),
+  TrayWeight::Refined=>fs::read(r"C:\Windows\Fonts\tahoma.ttf")
+    .or_else(|_|fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
+    .or_else(|_|classic_font()),
+ }.ok()?;
  let font=fontdue::Font::from_bytes(font_bytes,fontdue::FontSettings::default()).ok()?;
  let persian=pd(day);
  let digits:Vec<char>=persian.chars().collect();
@@ -292,9 +355,9 @@ fn tray_day_icon_fallback(day:u32,theme:TrayTheme)->Option<Icon>{
  Icon::from_rgba(rgba,16,16).ok()
 }
 
-fn tray(date:(i32,u32,u32),theme:TrayTheme)->Option<(TrayIcon,MenuId,MenuId,MenuId,MenuId)>{
+fn tray(date:(i32,u32,u32),theme:TrayTheme,weight:TrayWeight)->Option<(TrayIcon,MenuId,MenuId,MenuId,MenuId)>{
  let (y,m,d)=date;
- let icon=tray_day_icon(d,theme)?;
+ let icon=tray_day_icon(d,theme,weight)?;
  let menu=Menu::new();
  let open=MenuItem::new("Open Sushi Calendar",true,None);
  let today=MenuItem::new("Today",true,None);
@@ -378,7 +441,7 @@ fn wstr(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
 #[cfg(windows)]
 unsafe fn native_note_create()->windows_sys::Win32::Foundation::HWND{
  use windows_sys::Win32::UI::WindowsAndMessaging::*;
- let title=wstr("Sushi Calendar v2.5.121");
+ let title=wstr("Sushi Calendar v2.5.122");
  let parent=FindWindowW(std::ptr::null(),title.as_ptr());
  if parent.is_null(){return std::ptr::null_mut();}
  // Load the system RichEdit implementation for per-paragraph formatting.
@@ -593,7 +656,8 @@ impl App{
    let initial_date=ty_now();
    // If Windows has no readable setting, preserve the original white icon.
    let initial_theme=read_tray_theme().unwrap_or(TrayTheme::Dark);
-   let result=tray(initial_date,initial_theme);
+   let tray_weight=detect_tray_weight();
+   let result=tray(initial_date,initial_theme,tray_weight);
    let ids=result.as_ref().map(|(_,a,b,c,d)|(a.clone(),b.clone(),c.clone(),d.clone()));
    let _=ids_tx.send(ids);
    let Some((tr,_,_,_,_))=result else {diagnostic_log("TRAY_OWNER creation failed");return};
@@ -618,7 +682,7 @@ impl App{
      }
      let current_icon=(current,current_theme);
      if current_icon!=last_icon {
-      let icon_ok=tray_day_icon(current.2,current_theme).map(|ic|tr.set_icon(Some(ic)).is_ok()).unwrap_or(false);
+      let icon_ok=tray_day_icon(current.2,current_theme,tray_weight).map(|ic|tr.set_icon(Some(ic)).is_ok()).unwrap_or(false);
       diagnostic_log(&format!("TRAY_OWNER icon {:?} -> {:?}; applied={}",last_icon,current_icon,icon_ok));
       // Retry automatically if the shell did not accept the new icon.
       if icon_ok {last_icon=current_icon;}
@@ -961,14 +1025,15 @@ fn load_private_font() -> Option<PrivateFont> {
  None
 }
 fn main(){
- diagnostic_log("START Sushi Calendar 2.5.121");
+ diagnostic_log("START Sushi Calendar 2.5.122");
  let startup_launch=std::env::args().any(|arg|arg=="--startup" || arg=="--tray" || arg=="--hidden");
  #[cfg(windows)] let _single_guard=match single_instance_guard(startup_launch){Some(g)=>g,None=>return};
  #[cfg(windows)] let _private_font=load_private_font();
  #[cfg(windows)] if std::env::args().any(|arg|arg=="--font-check") {
+  let weight=detect_tray_weight();
   for theme in [TrayTheme::Light,TrayTheme::Dark] {
    for day in 1..=31 {
-    diagnostic_log(&format!("FONT_CHECK day={} theme={:?} nastaliq={} fallback={}",day,theme,tray_nastaliq_icon(day,theme).is_some(),tray_day_icon_fallback(day,theme).is_some()));
+    diagnostic_log(&format!("FONT_CHECK day={} theme={:?} profile={:?} nastaliq={} fallback={}",day,theme,weight,tray_nastaliq_icon(day,theme,weight).is_some(),tray_day_icon_fallback(day,theme,weight).is_some()));
    }
   }
   return;
@@ -985,4 +1050,4 @@ fn main(){
    }
   });
  }
- let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.121",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
+ let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.122",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}

@@ -2,14 +2,14 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 chcp 65001 >nul
-title Sushi Calendar v2.5.121 Builder
+title Sushi Calendar v2.5.122 Builder
 echo ==============================================
-echo Sushi Calendar v2.5.121 - Adaptive Tray Theme
+echo Sushi Calendar v2.5.122 - Windows 11 Refined Tray
 echo ==============================================
 if not exist "Release" mkdir "Release"
 rem Never leave a stale installer or portable executable under the current version.
-if exist "Release\Sushi_Calendar_v2.5.121_Setup.exe" del /f /q "Release\Sushi_Calendar_v2.5.121_Setup.exe"
-if exist "Release\Sushi_Calendar_v2.5.121_Portable.exe" del /f /q "Release\Sushi_Calendar_v2.5.121_Portable.exe"
+if exist "Release\Sushi_Calendar_v2.5.122_Setup.exe" del /f /q "Release\Sushi_Calendar_v2.5.122_Setup.exe"
+if exist "Release\Sushi_Calendar_v2.5.122_Portable.exe" del /f /q "Release\Sushi_Calendar_v2.5.122_Portable.exe"
 echo [1/2] Building Rust release...
 cargo build --release --offline
 if errorlevel 1 (
@@ -18,10 +18,10 @@ if errorlevel 1 (
  if errorlevel 1 goto :rustfail
 )
 if not exist "target\release\mr_calendar.exe" goto :rustfail
-copy /y "target\release\mr_calendar.exe" "Release\Sushi_Calendar_v2.5.121_Portable.exe" >nul
+copy /y "target\release\mr_calendar.exe" "Release\Sushi_Calendar_v2.5.122_Portable.exe" >nul
 if errorlevel 1 goto :rustfail
 if exist "IranNastaliq-v309-Regular.ttf" copy /y "IranNastaliq-v309-Regular.ttf" "Release\IranNastaliq-v309-Regular.ttf" >nul
-echo SUCCESS: Release\Sushi_Calendar_v2.5.121_Portable.exe
+echo SUCCESS: Release\Sushi_Calendar_v2.5.122_Portable.exe
 echo.
 echo [2/2] Looking for Inno Setup 6...
 set "ISCC="
@@ -33,9 +33,9 @@ if not defined ISCC goto :noinno
 echo Found: %ISCC%
 "%ISCC%" "installer.iss"
 if errorlevel 1 goto :setupfail
-if not exist "Release\Sushi_Calendar_v2.5.121_Setup.exe" goto :setupfail
-for %%F in ("Release\Sushi_Calendar_v2.5.121_Setup.exe") do if %%~zF LSS 1000000 goto :setupfail
-echo SUCCESS: Release\Sushi_Calendar_v2.5.121_Setup.exe
+if not exist "Release\Sushi_Calendar_v2.5.122_Setup.exe" goto :setupfail
+for %%F in ("Release\Sushi_Calendar_v2.5.122_Setup.exe") do if %%~zF LSS 1000000 goto :setupfail
+echo SUCCESS: Release\Sushi_Calendar_v2.5.122_Setup.exe
 echo.
 echo Build complete. Both files were created.
 pause
@@ -47,7 +47,7 @@ echo Download Inno Setup 6: https://jrsoftware.org/isdl.php
 pause
 exit /b 2
 :setupfail
-if exist "Release\Sushi_Calendar_v2.5.121_Setup.exe" del /f /q "Release\Sushi_Calendar_v2.5.121_Setup.exe"
+if exist "Release\Sushi_Calendar_v2.5.122_Setup.exe" del /f /q "Release\Sushi_Calendar_v2.5.122_Setup.exe"
 echo ERROR: Inno Setup failed or output was unexpectedly small.
 echo Portable is available; Setup was NOT produced.
 pause
