@@ -1,0 +1,24 @@
+Sushi Calendar 2.5.125 - Windows acceptance (pending)
+[ ] Exit the old app completely (including an instance left after uninstall).
+[ ] Back up notes/config and widget preferences. Do not delete user data.
+[ ] Build Portable and Setup with build.bat; run cargo test on Windows.
+[ ] Use a clean Windows 11 account with no installed IranNastaliq/Noto and
+    no TTF beside the EXE. Run Portable; check weekday, day and month/year.
+[ ] Compare every date visually (1..31), including 5, 8, 10, 20, 25, 30.
+    Review the same day in both widget and tray.
+[ ] Run Portable --font-check after exiting any running instance.
+    Expect 31 day masks, 7 weekday masks, 36 footer checks, 372 size/theme
+    icon checks and 62 active profile icon checks to return true.
+[ ] Confirm log: FONT selected face=IranNastaliq 3.09 source=original-bundled-atlas
+    WIDGET_FONT actual=IranNastaliq 3.09 (original bundled atlas)
+    TRAY_RENDER font=IranNastaliq-3.09-bundled layout=Original icon=true
+[ ] Native Light/Dark theme changes, Windows 10 and 11, taskbar DPI levels,
+    100/125/150/200%, sleep and midnight/month/year rollover.
+[ ] Widget resize, move, lock, reset, multi-monitor, session restart.
+[ ] Open calendar, popup, notes, reminders, holidays and auto-start.
+[ ] Install over closed older version; repeat setup with v125 running.
+    Confirm app closes, widget and tray disappear. Test uninstall while running.
+[ ] Confirm no process or startup entry remains after uninstall; user notes
+    and preferences remain and can be recovered by reinstalling.
+[ ] Before publishing, confirm the font creator's authorization covers
+    the intended distribution of font-containing executables/source.

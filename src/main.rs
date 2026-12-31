@@ -13,6 +13,62 @@ static STARTUP_HIDDEN:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBoo
 #[cfg(windows)]
 const SINGLE_EVENT:&str="Local\\SushiCalendar_OpenExisting_v251";
 #[cfg(windows)]
+const SHUTDOWN_EVENT:&str="Local\\SushiCalendar_Shutdown_v251";
+#[cfg(windows)]
+static SHUTDOWN_REQUESTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static TRAY_STOPPED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+fn start_shutdown_listener(){
+ use windows_sys::Win32::System::Threading::{CreateEventW,WaitForSingleObject};
+ use windows_sys::Win32::Foundation::CloseHandle;
+ let handle=unsafe{CreateEventW(std::ptr::null(),0,0,wstr(SHUTDOWN_EVENT).as_ptr())};
+ if handle.is_null(){diagnostic_log("SHUTDOWN event creation failed");return;}
+ let handle=handle as usize;
+ std::thread::spawn(move||{
+  let handle=handle as windows_sys::Win32::Foundation::HANDLE;
+  let result=unsafe{WaitForSingleObject(handle,0xffffffff)};
+  unsafe{CloseHandle(handle);}
+  if result!=0{return;}
+  diagnostic_log("SHUTDOWN requested");
+  // Close the native widget first so its WM_CLOSE saves its final geometry.
+  unsafe{
+   use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,SendMessageTimeoutW,SMTO_ABORTIFHUNG,WM_CLOSE};
+   let widget=FindWindowW(wstr("SushiDesktopWidget2593").as_ptr(),std::ptr::null());
+   if !widget.is_null(){
+    let mut result=0usize;
+    let _=SendMessageTimeoutW(widget,WM_CLOSE,0,0,SMTO_ABORTIFHUNG,1200,&mut result);
+   }
+  }
+  SHUTDOWN_REQUESTED.store(true,Ordering::SeqCst);
+  // Remove the tray icon on its actual owner thread before ending the process.
+  for _ in 0..24{
+   if TRAY_STOPPED.load(Ordering::SeqCst){break;}
+   std::thread::sleep(std::time::Duration::from_millis(100));
+  }
+  // Do not terminate while a committed note/reminder/settings write is in flight.
+  let _saving=STORE_SAVE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+  diagnostic_log("SHUTDOWN exiting");
+  std::process::exit(0);
+ });
+}
+#[cfg(windows)]
+fn request_shutdown(){
+ use windows_sys::Win32::System::Threading::{OpenEventW,SetEvent};
+ use windows_sys::Win32::Foundation::CloseHandle;
+ unsafe{
+  let h=OpenEventW(0x0002,0,wstr(SHUTDOWN_EVENT).as_ptr());
+  if !h.is_null(){
+   let ok=SetEvent(h)!=0;
+   CloseHandle(h);
+   if ok{return;}
+  }
+ }
+ // Preserve the existing manual Exit behavior if the event could not be opened.
+ std::process::exit(0);
+}
+
+#[cfg(windows)]
 fn single_instance_guard(startup_launch:bool)->Option<(windows_sys::Win32::Foundation::HANDLE,windows_sys::Win32::Foundation::HANDLE)>{
  use windows_sys::Win32::System::Threading::{CreateEventW,CreateMutexW,SetEvent};
  use windows_sys::Win32::Foundation::{GetLastError,CloseHandle,ERROR_ALREADY_EXISTS};
@@ -38,7 +94,7 @@ const BLUE:Color32=Color32::from_rgb(36,112,240);
 #[cfg(windows)]
 fn restore_native_window(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SetForegroundWindow,SW_SHOW,SW_RESTORE};
- let title:Vec<u16>="Sushi Calendar v2.5.122\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.125\0".encode_utf16().collect();
  unsafe{
   let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());
   if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOW);ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}
@@ -47,7 +103,7 @@ fn restore_native_window(){
 #[cfg(windows)]
 fn hide_main_native(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_HIDE};
- let title=wstr("Sushi Calendar v2.5.122");
+ let title=wstr("Sushi Calendar v2.5.125");
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_HIDE);}}
 }
 #[cfg(not(windows))]
@@ -55,7 +111,7 @@ fn restore_native_window(){}
 #[cfg(windows)]
 fn wake_native_window_for_mini(){
  use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SW_SHOWNOACTIVATE};
- let title:Vec<u16>="Sushi Calendar v2.5.122\0".encode_utf16().collect();
+ let title:Vec<u16>="Sushi Calendar v2.5.125\0".encode_utf16().collect();
  unsafe {let hwnd=FindWindowW(std::ptr::null(),title.as_ptr());if !hwnd.is_null(){ShowWindow(hwnd,SW_SHOWNOACTIVATE);}}
 }
 #[cfg(not(windows))]
@@ -89,7 +145,7 @@ fn read_tray_theme()->Option<TrayTheme>{
 #[cfg(not(windows))]
 fn read_tray_theme()->Option<TrayTheme>{None}
 
-// Preserve v2.5.121 exactly on Windows 10. Windows 11 starts at build 22000.
+// Keep separate classic and refined tray profiles. Windows 11 starts at build 22000.
 // If the build cannot be read, use the known-good Classic rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrayWeight { Classic, Refined }
@@ -98,7 +154,7 @@ impl TrayWeight {
   match build { Some(n) if n>=22000=>Self::Refined, _=>Self::Classic }
  }
  fn nastaliq_gamma(self)->f32 {
-  match self { Self::Classic=>0.82, Self::Refined=>1.25 }
+  match self { Self::Classic=>0.82, Self::Refined=>0.95 }
  }
 }
 #[cfg(windows)]
@@ -157,207 +213,158 @@ fn fonts(ctx:&egui::Context){
  }
 }
 
-// v2.5.120: draw the whole Persian date through Windows GDI, which handles
-// Nastaliq joining/shaping. Supersampling improves readability at 16x16.
-#[cfg(windows)]
-fn tray_nastaliq_icon(day:u32,theme:TrayTheme,weight:TrayWeight)->Option<Icon>{
- use windows_sys::Win32::Graphics::Gdi::{
-  CreateCompatibleDC,DeleteDC,CreateDIBSection,DeleteObject,SelectObject,
-  CreateFontW,GetTextFaceW,SetBkMode,SetTextColor,SetBkColor,
-  BITMAPINFO,BITMAPINFOHEADER,BI_RGB,DIB_RGB_COLORS,
-  DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
-  ANTIALIASED_QUALITY,DEFAULT_PITCH,FW_NORMAL,TRANSPARENT,
-
- };
- // DrawTextW is linked directly to user32 to avoid SDK module path differences.
- #[link(name = "user32")]
- extern "system" {
-  fn DrawTextW(hdc: *mut std::ffi::c_void, text: *const u16, len: i32,
-               rect: *mut windows_sys::Win32::Foundation::RECT, format: u32) -> i32;
+const IRAN_FACE:&str="IranNastaliq 3.09";
+const ORIGINAL_FONT:&[u8]=include_bytes!("../assets/fonts/IranNastaliq-v309-Regular.ttf");
+const FONT_LICENSE:&str=include_str!("../assets/fonts/IranNastaliq-License.txt");
+// These masks are generated from the original Persian font with RAQM shaping.
+// They are independent of Windows font substitution and use separate sizes for
+// the widget and tray. No artificial per-digit width or height adjustment.
+const TRAY_SIZES:[usize;6]=[16,20,24,32,40,48];
+const IRAN_ALPHA:&[u8]=include_bytes!("../assets/fonts/IranNastaliq-TrayAlpha.bin");
+const WIDGET_GLYPHS:&[u8]=include_bytes!("../assets/fonts/IranNastaliq-WidgetGlyphs.bin");
+const YEAR_METRICS:&[u8]=include_bytes!("../assets/fonts/IranNastaliq-YearMetrics.bin");
+const GLYPH_COUNT:usize=60;
+struct OriginalGlyph { mask:image::GrayImage, left:i32, top:i32 }
+fn original_glyph(index:usize)->Option<OriginalGlyph>{
+ if index>=GLYPH_COUNT || WIDGET_GLYPHS.len()<GLYPH_COUNT*8{return None;}
+ let mut offset=GLYPH_COUNT*8;
+ for i in 0..GLYPH_COUNT{
+  let p=i*8;
+  let w=u16::from_le_bytes([WIDGET_GLYPHS[p],WIDGET_GLYPHS[p+1]]) as usize;
+  let h=u16::from_le_bytes([WIDGET_GLYPHS[p+2],WIDGET_GLYPHS[p+3]]) as usize;
+  let left=i16::from_le_bytes([WIDGET_GLYPHS[p+4],WIDGET_GLYPHS[p+5]]) as i32;
+  let top=i16::from_le_bytes([WIDGET_GLYPHS[p+6],WIDGET_GLYPHS[p+7]]) as i32;
+  if w==0 || h==0 || w>2048 || h>1024{return None;}
+  let end=offset+w*h;
+  let alpha=WIDGET_GLYPHS.get(offset..end)?;
+  if i==index{
+   let mask=image::GrayImage::from_raw(w as u32,h as u32,alpha.to_vec())?;
+   return Some(OriginalGlyph{mask,left,top});
+  }
+  offset=end;
  }
- const DT_CENTER: u32 = 0x00000001;
- const DT_VCENTER: u32 = 0x00000004;
- const DT_SINGLELINE: u32 = 0x00000020;
- use windows_sys::Win32::Foundation::RECT;
- const N:i32=192;
- unsafe{
-  let dc=CreateCompatibleDC(std::ptr::null_mut());
-  if dc.is_null(){return None;}
-  let mut bmi:BITMAPINFO=std::mem::zeroed();
-  bmi.bmiHeader.biSize=std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-  bmi.bmiHeader.biWidth=N;
-  bmi.bmiHeader.biHeight=-N; // top-down pixels
-  bmi.bmiHeader.biPlanes=1;
-  bmi.bmiHeader.biBitCount=32;
-  bmi.bmiHeader.biCompression=BI_RGB;
-  let mut bits: *mut std::ffi::c_void=std::ptr::null_mut();
-  let bitmap=CreateDIBSection(dc,&bmi,DIB_RGB_COLORS,&mut bits,std::ptr::null_mut(),0);
-  if bitmap.is_null() || bits.is_null(){DeleteDC(dc);return None;}
-  let old_bitmap=SelectObject(dc,bitmap as _);
-  let face:Vec<u16>="IranNastaliq 3.09\0".encode_utf16().collect();
-  let font=CreateFontW(-64,0,0,0,FW_NORMAL as i32,0,0,0,
-   DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,
-   ANTIALIASED_QUALITY as u32,DEFAULT_PITCH as u32,face.as_ptr());
-  if font.is_null(){
-   SelectObject(dc,old_bitmap);DeleteObject(bitmap as _);DeleteDC(dc);return None;
+ None
+}
+fn widget_day_mask(day:u32)->Option<image::GrayImage>{
+ if !(1..=31).contains(&day){return None;}
+ Some(original_glyph(day as usize-1)?.mask)
+}
+fn widget_weekday_mask(name:&str)->Option<image::GrayImage>{
+ let index=WEEK.iter().position(|&n|n==name)?;
+ Some(original_glyph(31+index)?.mask)
+}
+// Use advances from the original font, in 1/64-pixel units, and preserve
+// its original baseline when composing an arbitrary Persian calendar year.
+fn year_metric(index:usize)->Option<i32>{
+ let p=index.checked_mul(4)?;
+ Some(i32::from_le_bytes(YEAR_METRICS.get(p..p+4)?.try_into().ok()?))
+}
+fn widget_footer_mask(year:i32,month:u32)->Option<image::GrayImage>{
+ if year<1 || !(1..=12).contains(&month){return None;}
+ let digits:Vec<usize>=year.to_string().bytes().map(|b|(b-b'0') as usize).collect();
+ let mut parts:Vec<(OriginalGlyph,i32,i32)>=Vec::new();
+ let mut advance=0i32;
+ for (i,&digit) in digits.iter().enumerate(){
+  let glyph=original_glyph(50+digit)?;
+  let x=((advance as f64/64.0).round() as i32)+glyph.left;
+  let y=glyph.top;
+  parts.push((glyph,x,y));
+  advance+=if let Some(&next)=digits.get(i+1){year_metric(digit*10+next)?}else{year_metric(100+digit)?};
+ }
+ let glyph=original_glyph(38+month as usize-1)?;
+ let x=(((advance+year_metric(110)?) as f64/64.0).round() as i32)+glyph.left;
+ let y=glyph.top;
+ parts.push((glyph,x,y));
+ let left=parts.iter().map(|(_,x,_)|*x).min()?;
+ let top=parts.iter().map(|(_,_,y)|*y).min()?;
+ let right=parts.iter().map(|(g,x,_)|*x+g.mask.width() as i32).max()?;
+ let bottom=parts.iter().map(|(g,_,y)|*y+g.mask.height() as i32).max()?;
+ let (w,h)=(right-left,bottom-top);
+ if w<=0 || h<=0 || w>4096 || h>1024{return None;}
+ let mut canvas=image::GrayImage::new(w as u32,h as u32);
+ for (g,x,y) in parts{
+  for (gx,gy,pixel) in g.mask.enumerate_pixels(){
+   let dest=canvas.get_pixel_mut((x-left) as u32+gx,(y-top) as u32+gy);
+   dest.0[0]=dest.0[0].max(pixel.0[0]);
   }
-  let old_font=SelectObject(dc,font as _);
-  let mut actual=[0u16;64];
-  let len=GetTextFaceW(dc,actual.len() as i32,actual.as_mut_ptr());
-  let actual_face=String::from_utf16_lossy(&actual[..(len.max(0) as usize).min(63)]);
-  if !actual_face.trim_end_matches('\0').eq_ignore_ascii_case("IranNastaliq 3.09"){
-   SelectObject(dc,old_font);DeleteObject(font as _);
-   SelectObject(dc,old_bitmap);DeleteObject(bitmap as _);DeleteDC(dc);return None;
+ }
+ Some(canvas)
+}
+fn closest_tray_size(requested:usize)->usize{
+ TRAY_SIZES.iter().copied().min_by_key(|&n|n.abs_diff(requested)).unwrap_or(16)
+}
+fn tray_icon_side(weight:TrayWeight)->usize{
+ if weight==TrayWeight::Classic{return 16;}
+ #[cfg(windows)] {
+  use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_CXSMICON,SM_CYSMICON};
+  let side=unsafe{GetSystemMetrics(SM_CXSMICON).max(GetSystemMetrics(SM_CYSMICON)).max(16)} as usize;
+  return closest_tray_size(side);
+ }
+ #[cfg(not(windows))] {16}
+}
+fn iran_tray_alpha(day:u32,side:usize)->Option<&'static [u8]>{
+ if !(1..=31).contains(&day){return None;}
+ let mut offset=0usize;
+ for n in TRAY_SIZES {
+  let area=n*n;
+  if n==side{
+   let start=offset+(day as usize-1)*area;
+   return IRAN_ALPHA.get(start..start+area);
   }
-  let pixels=std::slice::from_raw_parts_mut(bits as *mut u8,(N*N*4) as usize);
-  pixels.fill(0);
-  SetBkMode(dc,TRANSPARENT as i32);
-  SetBkColor(dc,0);
-  // Keep the GDI source white on black: its intensity is the alpha mask.
-  // Recolor only the output RGB, so black digits retain exactly the same shape.
-  SetTextColor(dc,0x00ffffff);
-  let digits=pd(day);
-  let utf16:Vec<u16>=digits.encode_utf16().collect();
-  // Nastaliq has a high ascender and a low, sloping baseline.
-  // Leave generous vertical margins to avoid clipping.
-  let mut rect=RECT{left:0,top:0,right:N,bottom:N};
-  DrawTextW(dc,utf16.as_ptr(),utf16.len() as i32,&mut rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-  // Find the actual drawn glyph bounds and fit them to a 15x15 tray area.
-  // This avoids the large empty margins built into Nastaliq font metrics.
-  let mut min_x=192usize;let mut min_y=192usize;
-  let mut max_x=0usize;let mut max_y=0usize;
-  for y in 0..192usize{for x in 0..192usize{
-   let k=(y*192+x)*4;
-   if pixels[k].max(pixels[k+1]).max(pixels[k+2])>12{
-    min_x=min_x.min(x);min_y=min_y.min(y);
-    max_x=max_x.max(x);max_y=max_y.max(y);
+  offset+=31*area;
+ }
+ None
+}
+fn iran_tray_icon(day:u32,theme:TrayTheme,weight:TrayWeight,side:usize)->Option<Icon>{
+ let alpha=iran_tray_alpha(day,side)?;
+ let ink=theme.ink();
+ let gamma=weight.nastaliq_gamma();
+ let mut rgba=Vec::with_capacity(alpha.len()*4);
+ for &a in alpha {
+  let coverage=((a as f32/255.0).powf(gamma)*255.0).round() as u8;
+  rgba.extend_from_slice(&[ink,ink,ink,coverage]);
+ }
+ Icon::from_rgba(rgba,side as u32,side as u32).ok()
+}
+#[cfg(test)]
+mod bundled_font_tests{
+ use super::*;
+ #[test]
+ fn all_tray_days_and_sizes(){
+  assert_eq!(IRAN_ALPHA.len(),31*TRAY_SIZES.iter().map(|&n|n*n).sum::<usize>());
+  for side in TRAY_SIZES{
+   for day in 1..=31{
+    let mask=iran_tray_alpha(day,side).unwrap();
+    assert_eq!(mask.len(),side*side);
+    assert!(mask.iter().any(|&a|a>=100));
    }
-  }}
-  let mut rgba=vec![0u8;16*16*4];
-  if min_x<=max_x && min_y<=max_y{
-   let glyph_w=(max_x-min_x+1) as f32;
-   let glyph_h=(max_y-min_y+1) as f32;
-   let scale=(15.0/glyph_w).min(14.0/glyph_h);
-   let dest_w=glyph_w*scale;let dest_h=glyph_h*scale;
-   let offset_x=(16.0-dest_w)*0.5;
-   let offset_y=(16.0-dest_h)*0.5;
-   for y in 0..16usize{for x in 0..16usize{
-    let mut coverage=0u32;
-    for sy in 0..4usize{for sx in 0..4usize{
-     let dx=x as f32+(sx as f32+0.5)/4.0;
-     let dy=y as f32+(sy as f32+0.5)/4.0;
-     let source_x=(dx-offset_x)/scale+min_x as f32;
-     let source_y=(dy-offset_y)/scale+min_y as f32;
-     if source_x>=min_x as f32 && source_x<(max_x+1) as f32 &&
-        source_y>=min_y as f32 && source_y<(max_y+1) as f32{
-      let ix=(source_x as usize).min(191);
-      let iy=(source_y as usize).min(191);
-      let k=(iy*192+ix)*4;
-      coverage+=pixels[k].max(pixels[k+1]).max(pixels[k+2]) as u32;
-     }
-    }}
-    let k=(y*16+x)*4;
-    let ink=theme.ink();
-    rgba[k]=ink;rgba[k+1]=ink;rgba[k+2]=ink;
-    // Refined: reduce partial-coverage edge pixels, not glyph size or full strokes.
-    rgba[k+3]=((coverage/16) as f32 / 255.0).powf(weight.nastaliq_gamma()).mul_add(255.0,0.0).round() as u8;
-   }}
   }
-  SelectObject(dc,old_font);DeleteObject(font as _);
-  SelectObject(dc,old_bitmap);DeleteObject(bitmap as _);DeleteDC(dc);
-  if !rgba.chunks_exact(4).any(|px|px[3]>0){return None;}
-  Icon::from_rgba(rgba,16,16).ok()
+  assert!(iran_tray_alpha(0,16).is_none());
+  assert!(iran_tray_alpha(32,16).is_none());
+  assert!(iran_tray_alpha(1,17).is_none());
+ }
+ #[test]
+ fn every_widget_label_and_date(){
+  for day in 1..=31{assert!(widget_day_mask(day).unwrap().as_raw().iter().any(|&a|a>=128));}
+  assert!(widget_day_mask(0).is_none());
+  assert!(widget_day_mask(32).is_none());
+  for name in WEEK{assert!(widget_weekday_mask(name).unwrap().as_raw().iter().any(|&a|a>=128));}
+  for year in [1,999,1405,1406,1499,1500,2000,9999,i32::MAX]{
+   for month in 1..=12{assert!(widget_footer_mask(year,month).unwrap().as_raw().iter().any(|&a|a>=128));}
+  }
+  assert!(widget_footer_mask(1405,0).is_none());
+  assert!(widget_footer_mask(1405,13).is_none());
+  assert!(widget_footer_mask(0,1).is_none());
  }
 }
-
-fn tray_day_icon(day:u32,theme:TrayTheme,weight:TrayWeight)->Option<Icon>{
- #[cfg(windows)]
- if let Some(icon)=tray_nastaliq_icon(day,theme,weight){
-  diagnostic_log(&format!("TRAY_RENDER day={} theme={:?} profile={:?} font=IranNastaliq",day,theme,weight));
-  return Some(icon);
- }
- let icon=tray_day_icon_fallback(day,theme,weight);
- diagnostic_log(&format!("TRAY_RENDER day={} theme={:?} profile={:?} font=fallback icon={}",day,theme,weight,icon.is_some()));
+fn tray_day_icon(day:u32,theme:TrayTheme,weight:TrayWeight,side:usize)->Option<Icon>{
+ let icon=iran_tray_icon(day,theme,weight,side);
+ diagnostic_log(&format!("TRAY_RENDER day={} theme={:?} profile={:?} size={} font=IranNastaliq-3.09-bundled layout=Original icon={}",day,theme,weight,side,icon.is_some()));
  icon
 }
-
-fn tray_day_icon_fallback(day:u32,theme:TrayTheme,weight:TrayWeight)->Option<Icon>{
- // 16x16 Windows tray icon: render Persian digits directly at native size.
- // Keep the entire old font selection chain for Classic.
- let classic_font=|| fs::read(r"C:\Windows\Fonts\tahomabd.ttf")
-  .or_else(|_| fs::read(r"C:\Windows\Fonts\seguisb.ttf"))
-  .or_else(|_| fs::read(r"C:\Windows\Fonts\tahoma.ttf"));
- let font_bytes=match weight {
-  TrayWeight::Classic=>classic_font(),
-  TrayWeight::Refined=>fs::read(r"C:\Windows\Fonts\tahoma.ttf")
-    .or_else(|_|fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
-    .or_else(|_|classic_font()),
- }.ok()?;
- let font=fontdue::Font::from_bytes(font_bytes,fontdue::FontSettings::default()).ok()?;
- let persian=pd(day);
- let digits:Vec<char>=persian.chars().collect();
- let size=14.0f32; // Fit full-height Persian digits into the native 16px tray icon.
- let mut glyphs:Vec<(usize,usize,Vec<u8>,bool)>=Vec::new();
- for c in digits{
-  if c=='۰'{
-   // Compact filled Persian zero: solid diamond, positioned below the other digits.
-   // 4x5 alpha bitmap, no hollow center, with softened corner pixels.
-   let (w,h)=(4usize,5usize);
-   let bitmap:Vec<u8>=vec![
-       0, 100, 100,   0,
-     110, 255, 255, 110,
-     255, 255, 255, 255,
-     110, 255, 255, 110,
-       0, 100, 100,   0,
-   ];
-   glyphs.push((w,h,bitmap,true));
-  }else{
-   let (m,bm)=font.rasterize(c,size);
-   glyphs.push((m.width,m.height,bm,false));
-  }
- }
- let gap=1usize;
- // Fit the complete fallback date into the icon without clipping.
- let raw_w=glyphs.iter().map(|(w,_,_,_)|*w).sum::<usize>()+gap*glyphs.len().saturating_sub(1);
- let raw_h=glyphs.iter().map(|(_,h,_,_)|*h).max().unwrap_or(1);
- if raw_w>15 || raw_h>14 {
-  let scale=(15.0/raw_w.max(1) as f32).min(14.0/raw_h.max(1) as f32);
-  for (w,h,bm,_) in &mut glyphs {
-   if *w==0 || *h==0 {continue;}
-   let nw=((*w as f32*scale).floor() as usize).max(1);
-   let nh=((*h as f32*scale).floor() as usize).max(1);
-   if let Some(img)=image::GrayImage::from_raw(*w as u32,*h as u32,std::mem::take(bm)) {
-    *bm=image::imageops::resize(&img,nw as u32,nh as u32,image::imageops::FilterType::Triangle).into_raw();
-    *w=nw;*h=nh;
-   }
-  }
- }
- let total_w=glyphs.iter().map(|(w,_,_,_)|*w).sum::<usize>()+gap*glyphs.len().saturating_sub(1);
- let max_h=glyphs.iter().map(|(_,h,_,_)|*h).max().unwrap_or(1);
- let mut rgba=vec![0u8;16*16*4];
- let mut xoff=16usize.saturating_sub(total_w)/2;
- let yoff=16usize.saturating_sub(max_h)/2;
- for (w,h,bm,is_zero) in glyphs{
-  for gy in 0..h{for gx in 0..w{
-   // Align the filled zero near the lower baseline of the other digits.
-   // Unlike the old fixed +5 offset this cannot push the zero out of the icon.
-   let zero_offset=max_h.saturating_sub(h).saturating_sub(1);
-   let x=xoff+gx;let y=yoff+gy+if is_zero { zero_offset } else { 0 };
-   if x<16 && y<16{
-    let i=(y*16+x)*4;
-    let ink=theme.ink();
-    rgba[i]=ink;rgba[i+1]=ink;rgba[i+2]=ink;
-    rgba[i+3]=rgba[i+3].max(bm[gy*w+gx]);
-   }
-  }}
-  xoff+=w+gap;
- }
- Icon::from_rgba(rgba,16,16).ok()
-}
-
-fn tray(date:(i32,u32,u32),theme:TrayTheme,weight:TrayWeight)->Option<(TrayIcon,MenuId,MenuId,MenuId,MenuId)>{
+fn tray(date:(i32,u32,u32),theme:TrayTheme,weight:TrayWeight,side:usize)->Option<(TrayIcon,MenuId,MenuId,MenuId,MenuId)>{
  let (y,m,d)=date;
- let icon=tray_day_icon(d,theme,weight)?;
+ let icon=tray_day_icon(d,theme,weight,side)?;
  let menu=Menu::new();
  let open=MenuItem::new("Open Sushi Calendar",true,None);
  let today=MenuItem::new("Today",true,None);
@@ -387,7 +394,8 @@ fn load()->Store{
  if let Ok(x)=fs::read_to_string(&old){if let Ok(v)=serde_json::from_str::<Store>(&x){save(&v);return v}}
  Store::default()
 }
-fn save(s:&Store){if let Ok(x)=serde_json::to_string_pretty(s){let p=path();if let Some(d)=p.parent(){let _=fs::create_dir_all(d);}let tmp=p.with_extension("json.tmp");if fs::write(&tmp,&x).is_ok(){let _=fs::remove_file(&p);let _=fs::rename(&tmp,&p);}}}
+static STORE_SAVE_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+fn save(s:&Store){let _saving=STORE_SAVE_LOCK.lock().unwrap_or_else(|e|e.into_inner());if let Ok(x)=serde_json::to_string_pretty(s){let p=path();if let Some(d)=p.parent(){let _=fs::create_dir_all(d);}let tmp=p.with_extension("json.tmp");if fs::write(&tmp,&x).is_ok(){let _=fs::remove_file(&p);let _=fs::rename(&tmp,&p);}}}
 fn reload_config()->Option<Store>{fs::read_to_string(path()).ok().and_then(|x|serde_json::from_str(&x).ok())}
 fn key(y:i32,m:u32,d:u32)->String{format!("{y:04}/{m:02}/{d:02}")}
 // v2.5.80: recurring Solar Hijri events, plus optional vetted per-year overrides.
@@ -441,7 +449,7 @@ fn wstr(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
 #[cfg(windows)]
 unsafe fn native_note_create()->windows_sys::Win32::Foundation::HWND{
  use windows_sys::Win32::UI::WindowsAndMessaging::*;
- let title=wstr("Sushi Calendar v2.5.122");
+ let title=wstr("Sushi Calendar v2.5.125");
  let parent=FindWindowW(std::ptr::null(),title.as_ptr());
  if parent.is_null(){return std::ptr::null_mut();}
  // Load the system RichEdit implementation for per-paragraph formatting.
@@ -657,19 +665,22 @@ impl App{
    // If Windows has no readable setting, preserve the original white icon.
    let initial_theme=read_tray_theme().unwrap_or(TrayTheme::Dark);
    let tray_weight=detect_tray_weight();
-   let result=tray(initial_date,initial_theme,tray_weight);
+   let initial_side=tray_icon_side(tray_weight);
+   let result=tray(initial_date,initial_theme,tray_weight,initial_side);
    let ids=result.as_ref().map(|(_,a,b,c,d)|(a.clone(),b.clone(),c.clone(),d.clone()));
    let _=ids_tx.send(ids);
-   let Some((tr,_,_,_,_))=result else {diagnostic_log("TRAY_OWNER creation failed");return};
+   let Some((tr,_,_,_,_))=result else {diagnostic_log("TRAY_OWNER creation failed");#[cfg(windows)] TRAY_STOPPED.store(true,Ordering::SeqCst);return};
    diagnostic_log(&format!("TRAY_OWNER started date={:?} theme={:?}",initial_date,initial_theme));
    #[cfg(windows)] unsafe {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW,TranslateMessage,DispatchMessageW,MSG,PM_REMOVE};
     // Keep theme refresh independent of the hidden main viewport, like date refresh.
-    let mut last_icon=(initial_date,initial_theme);
+    let mut last_icon=(initial_date,initial_theme,initial_side);
     let mut last_tip_date=initial_date;
     let mut current_theme=initial_theme;
+    let mut current_side=initial_side;
     let mut theme_checked_at=std::time::Instant::now();
     loop {
+     if SHUTDOWN_REQUESTED.load(Ordering::SeqCst){break;}
      let mut msg:MSG=std::mem::zeroed();
      while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0 {
       TranslateMessage(&msg);DispatchMessageW(&msg);
@@ -678,11 +689,12 @@ impl App{
      if theme_checked_at.elapsed()>=std::time::Duration::from_secs(1) {
       // Retain the last known theme on a transient registry read failure.
       if let Some(theme)=read_tray_theme(){current_theme=theme;}
+      current_side=tray_icon_side(tray_weight);
       theme_checked_at=std::time::Instant::now();
      }
-     let current_icon=(current,current_theme);
+     let current_icon=(current,current_theme,current_side);
      if current_icon!=last_icon {
-      let icon_ok=tray_day_icon(current.2,current_theme,tray_weight).map(|ic|tr.set_icon(Some(ic)).is_ok()).unwrap_or(false);
+      let icon_ok=tray_day_icon(current.2,current_theme,tray_weight,current_side).map(|ic|tr.set_icon(Some(ic)).is_ok()).unwrap_or(false);
       diagnostic_log(&format!("TRAY_OWNER icon {:?} -> {:?}; applied={}",last_icon,current_icon,icon_ok));
       // Retry automatically if the shell did not accept the new icon.
       if icon_ok {last_icon=current_icon;}
@@ -696,6 +708,9 @@ impl App{
      }
      std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    drop(tr);
+    diagnostic_log("TRAY_OWNER stopped");
+    TRAY_STOPPED.store(true,Ordering::SeqCst);
    }
    #[cfg(not(windows))] loop {std::thread::sleep(std::time::Duration::from_secs(30));}
   });
@@ -759,7 +774,7 @@ impl App{
     if ev.id==a{#[cfg(windows)] STARTUP_HIDDEN.store(false,Ordering::SeqCst);restore_native_window();cmd_menu.store(1,Ordering::SeqCst);repaint_menu.request_repaint();}
     else if ev.id==b{#[cfg(windows)] STARTUP_HIDDEN.store(false,Ordering::SeqCst);restore_native_window();cmd_menu.store(2,Ordering::SeqCst);repaint_menu.request_repaint();}
     else if ev.id==c{#[cfg(windows)] STARTUP_HIDDEN.store(false,Ordering::SeqCst);restore_native_window();cmd_menu.store(3,Ordering::SeqCst);repaint_menu.request_repaint();}
-    else if ev.id==d{std::process::exit(0);}
+    else if ev.id==d{#[cfg(windows)] request_shutdown();#[cfg(not(windows))] std::process::exit(0);}
    }));
   }
   Self{y,m,d,s:load(),note:"".into(),rtext:"".into(),rtime:"09:00".into(),holiday:"".into(),repeat:0,toast:"".into(),edit_note:false,edit_holiday:false,holiday_day:d,tray_day:d,_tray:tray_icon,tray_refresh,menu_open,menu_today,menu_note,menu_exit,was_min:false,pick_date:false,pick_y:y,pick_m:m,tray_cmd,#[cfg(windows)]native_popup_cmd,#[cfg(windows)]popup_note_request,#[cfg(windows)]native_note:std::ptr::null_mut(),note_last_aligned:String::new(),#[cfg(windows)]popup_note:std::ptr::null_mut(),popup_note_last_aligned:String::new(),popup_note_initialized:false,popup_open:false,popup_y:y,popup_m:m,popup_hide_pending:0,popup_note_text:String::new()}
@@ -1009,31 +1024,56 @@ impl Drop for PrivateFont {
  fn drop(&mut self) { unsafe { windows_sys::Win32::Graphics::Gdi::RemoveFontMemResourceEx(self.0); } }
 }
 #[cfg(windows)]
-fn load_private_font() -> Option<PrivateFont> {
- let exe=std::env::current_exe().ok()?;
- let mut candidates=vec![exe.parent()?.join("IranNastaliq-v309-Regular.ttf")];
- if let Some(dir)=dirs::data_dir(){candidates.push(dir.join("SushiCalendar").join("IranNastaliq-v309-Regular.ttf"));}
- for path in candidates {
-  let Ok(mut bytes)=fs::read(path) else {continue;};
-  let Ok(size)=u32::try_from(bytes.len()) else {continue;};
-  let mut count=0u32;
-  let handle=unsafe { windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(bytes.as_mut_ptr().cast(),size,std::ptr::null_mut(),&mut count) };
-  if !handle.is_null(){diagnostic_log("FONT private registration succeeded");return Some(PrivateFont(handle));}
-  diagnostic_log("FONT private registration failed");
+fn register_private_font(bytes:&[u8])->Option<PrivateFont>{
+ let mut bytes=bytes.to_vec();
+ let size=u32::try_from(bytes.len()).ok()?;
+ let mut count=0u32;
+ let handle=unsafe {windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(bytes.as_mut_ptr().cast(),size,std::ptr::null_mut(),&mut count)};
+ if handle.is_null(){return None;}
+ if count==0{
+  unsafe{windows_sys::Win32::Graphics::Gdi::RemoveFontMemResourceEx(handle);}
+  return None;
  }
- diagnostic_log("FONT private file unavailable; trying installed font or fallback");
- None
+ Some(PrivateFont(handle))
+}
+#[cfg(windows)]
+fn load_calendar_fonts()->Vec<PrivateFont>{
+ let mut handles=Vec::new();
+ if let Some(font)=register_private_font(ORIGINAL_FONT){
+  handles.push(font);
+  diagnostic_log("FONT private embedded IranNastaliq 3.09 registration succeeded");
+ }else{diagnostic_log("FONT private registration unavailable; original-font atlas is independent of GDI");}
+ diagnostic_log("FONT selected face=IranNastaliq 3.09 source=original-bundled-atlas");
+ // Make the original license readable even for a single-file Portable build.
+ if let Some(dir)=dirs::data_dir(){
+  let dir=dir.join("SushiCalendar");
+  if fs::create_dir_all(&dir).is_ok(){
+   let license=dir.join("IranNastaliq-License.txt");
+   if fs::read_to_string(&license).ok().as_deref()!=Some(FONT_LICENSE){let _=fs::write(license,FONT_LICENSE);}
+  }
+ }
+ handles
 }
 fn main(){
- diagnostic_log("START Sushi Calendar 2.5.122");
+ diagnostic_log("START Sushi Calendar 2.5.125");
  let startup_launch=std::env::args().any(|arg|arg=="--startup" || arg=="--tray" || arg=="--hidden");
  #[cfg(windows)] let _single_guard=match single_instance_guard(startup_launch){Some(g)=>g,None=>return};
- #[cfg(windows)] let _private_font=load_private_font();
+ #[cfg(windows)] start_shutdown_listener();
+ #[cfg(windows)] let _calendar_fonts=load_calendar_fonts();
  #[cfg(windows)] if std::env::args().any(|arg|arg=="--font-check") {
   let weight=detect_tray_weight();
+  for day in 1..=31 {diagnostic_log(&format!("FONT_CHECK widget date={} original_mask={}",day,widget_day_mask(day).is_some()));}
+  for name in WEEK {diagnostic_log(&format!("FONT_CHECK widget weekday={} original_mask={}",name,widget_weekday_mask(name).is_some()));}
+  for year in [1405,1406,1500]{for month in 1..=12{diagnostic_log(&format!("FONT_CHECK footer year={} month={} original_mask={}",year,month,widget_footer_mask(year,month).is_some()));}}
   for theme in [TrayTheme::Light,TrayTheme::Dark] {
+   for side in TRAY_SIZES {
+    for day in 1..=31 {
+     diagnostic_log(&format!("FONT_CHECK day={} theme={:?} size={} original_atlas={}",day,theme,side,iran_tray_icon(day,theme,weight,side).is_some()));
+    }
+   }
+   let side=tray_icon_side(weight);
    for day in 1..=31 {
-    diagnostic_log(&format!("FONT_CHECK day={} theme={:?} profile={:?} nastaliq={} fallback={}",day,theme,weight,tray_nastaliq_icon(day,theme,weight).is_some(),tray_day_icon_fallback(day,theme,weight).is_some()));
+    diagnostic_log(&format!("FONT_CHECK active date={} theme={:?} profile={:?} face={} icon={}",day,theme,weight,IRAN_FACE,tray_day_icon(day,theme,weight,side).is_some()));
    }
   }
   return;
@@ -1050,4 +1090,4 @@ fn main(){
    }
   });
  }
- let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.122",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}
+ let opt=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_visible(!startup_launch).with_inner_size([1180.,760.]).with_min_inner_size([1020.,660.]).with_icon(egui::IconData{rgba:image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap().into_rgba8().into_raw(),width:256,height:256}),..Default::default()};let _=eframe::run_native("Sushi Calendar v2.5.125",opt,Box::new(|cc|{fonts(&cc.egui_ctx);let mut v=egui::Visuals::dark();v.panel_fill=NAVY;cc.egui_ctx.set_visuals(v);Ok(Box::new(App::new(&cc.egui_ctx)))}));}

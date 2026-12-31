@@ -360,29 +360,57 @@ unsafe extern "system" fn widget_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
     }
     SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,0x00ffffff);
     let(y,m,d)=crate::ty_now();
-    // IranNastaliq when installed; Windows GDI falls back when absent.
-    let font=CreateFontW(-((26.0*scale).round() as i32).max(1),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("IranNastaliq 3.09").as_ptr());
-    let old=SelectObject(dc,font as _);
-    let mut header=wide(crate::weekday(y,m,d));let mut head=RECT{left:8,top:yy(11),right:w-8,bottom:yy(60)};
-    DrawTextW(dc,header.as_mut_ptr(),-1,&mut head,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING);
-    let mut footer=wide(&format!("{} {}",MONTHS[(m-1)as usize],pd(y)));let mut foot=RECT{left:8,top:yy(155),right:w-8,bottom:yy(205)};
-    DrawTextW(dc,footer.as_mut_ptr(),-1,&mut foot,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING);
-    SelectObject(dc,old);DeleteObject(font as _);
-    // v2.5.102: use the same IranNastaliq face as the widget header/footer.
-    // Draw the complete date as one shaped RTL string, not separate glyphs:
-    // Nastaliq glyph shaping and spacing must be handled by Windows GDI.
-    {
-      let big=CreateFontW(-((70.0*scale).round() as i32).max(1),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("IranNastaliq 3.09").as_ptr());
-      let previous=SelectObject(dc,big as _);
-      let mut day=wide(&pd(d));
-      let mut dr=RECT{left:8,top:yy(51),right:w-8,bottom:yy(161)};
-      DrawTextW(dc,day.as_mut_ptr(),-1,&mut dr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_RTLREADING|DT_NOPREFIX);
-      SelectObject(dc,previous);DeleteObject(big as _);
-    }
+    // All three widget regions use the same original IranNastaliq masks.
+    // Independently fit ink bounds without stretching the letters or digits.
+    let head=RECT{left:8,top:yy(6),right:w-8,bottom:yy(61)};
+    let foot=RECT{left:8,top:yy(155),right:w-8,bottom:yy(205)};
+    let dr=RECT{left:8,top:yy(51),right:w-8,bottom:yy(161)};
+    let header_ok=crate::widget_weekday_mask(crate::weekday(y,m,d))
+       .is_some_and(|mask|paint_widget_ink(dc,&mask,&head,bg,(40.0*scale).round() as i32));
+    let footer_ok=crate::widget_footer_mask(y,m)
+       .is_some_and(|mask|paint_widget_ink(dc,&mask,&foot,bg,(25.0*scale).round() as i32));
+    let day_ok=crate::widget_day_mask(d)
+       .is_some_and(|mask|paint_widget_ink(dc,&mask,&dr,bg,(48.0*scale).round() as i32));
+    let original="IranNastaliq 3.09 (original bundled atlas)";
+    log_widget_face(false,if header_ok && footer_ok{original}else{"original atlas paint failed"});
+    log_widget_face(true,if day_ok{original}else{"original atlas paint failed"});
    }
    EndPaint(hwnd,&ps);0
   },
   _=>DefWindowProcW(hwnd,msg,wp,lp)
+ }
+}
+// Native-sized output, no ClearType color fringes or GDI character advances.
+unsafe fn paint_widget_ink(dc:HDC,mask:&image::GrayImage,dest:&RECT,bg:u32,ink_height:i32)->bool{
+ if dest.right<=dest.left || dest.bottom<=dest.top || mask.width()==0 || mask.height()==0{return false;}
+ let mut bmi:BITMAPINFO=std::mem::zeroed();
+ bmi.bmiHeader.biSize=std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+ bmi.bmiHeader.biPlanes=1;bmi.bmiHeader.biBitCount=32;bmi.bmiHeader.biCompression=BI_RGB;
+ let dw=(dest.right-dest.left).max(1);let dh=(dest.bottom-dest.top).max(1);
+ let height=ink_height.max(1).min(dh);
+ let scale=(dw as f32/mask.width() as f32).min(height as f32/mask.height() as f32);
+ let tw=((mask.width() as f32*scale).round() as i32).clamp(1,dw);
+ let th=((mask.height() as f32*scale).round() as i32).clamp(1,dh);
+ let scaled=image::imageops::resize(mask,tw as u32,th as u32,image::imageops::FilterType::Lanczos3);
+ let mut pixels=Vec::with_capacity((tw*th*4) as usize);
+ let (b,g,r)=((bg>>16)&255,(bg>>8)&255,bg&255);
+ for a in scaled.into_raw(){
+  let blend=|c:u32| ((c*(255-a as u32)+255*a as u32+127)/255) as u8;
+  pixels.extend_from_slice(&[blend(b),blend(g),blend(r),0]);
+ }
+ bmi.bmiHeader.biWidth=tw;bmi.bmiHeader.biHeight=-th;
+ let x=dest.left+(dw-tw)/2;let y=dest.top+(dh-th)/2;
+ let lines=StretchDIBits(dc,x,y,tw,th,0,0,tw,th,pixels.as_ptr().cast(),&bmi,DIB_RGB_COLORS,SRCCOPY);
+ lines>0
+}
+fn log_widget_face(day:bool,face:&'static str){
+ static LABEL:std::sync::Mutex<&'static str>=std::sync::Mutex::new("");
+ static DIGIT:std::sync::Mutex<&'static str>=std::sync::Mutex::new("");
+ if let Ok(mut last)=(if day{&DIGIT}else{&LABEL}).lock(){
+  if *last!=face{
+   *last=face;
+   crate::diagnostic_log(&format!("WIDGET_FONT part={} actual={}",if day{"day"}else{"labels"},face));
+  }
  }
 }
 pub fn start_desktop_widget(request:Arc<AtomicU64>){
